@@ -1,5 +1,7 @@
 """Headless tests of the full Streamlit page (streamlit.testing.AppTest) with fake yfinance + fake Claude."""
 
+import json
+
 import pytest
 import yfinance
 from streamlit.testing.v1 import AppTest
@@ -33,16 +35,35 @@ def chat_texts(at):
 def test_dashboard_renders(no_key):
     at = run_app()
     metrics = {m.label: m.value for m in at.metric}
-    assert metrics["Current price"] == "200.00 USD"
+    assert metrics["Latest price"] == "200.00 USD"
     assert metrics["Market cap"] == "3.00T USD"
     assert metrics["Dividend yield"] == "0.45%"
     assert at.sidebar.radio[0].options == ["Beginner", "Intermediate", "Advanced"]
-    assert any("Not financial advice" in w for w in values(at.warning))
+    assert any("Not financial advice" in i for i in values(at.info))       # neutral style now
+    assert not any("Not financial advice" in w for w in values(at.warning))
+    assert "Current price" not in metrics
+
+
+def test_data_as_of_stamp(no_key):
+    at = run_app()
+    captions = " ".join(c.value for c in at.caption)
+    assert "Data as of Dec 09, 2026 4:00 PM EST (Yahoo Finance)" in captions
+    assert "delayed ~15 min" in captions
+    at = run_app("SHOP.TO")
+    assert "4:00 PM EST" in " ".join(c.value for c in at.caption)          # America/Toronto
+
+
+def test_data_as_of_falls_back_to_last_close(no_key, monkeypatch):
+    import conftest
+    info = {k: v for k, v in conftest.FAKE_INFO["AAPL"].items() if k != "regularMarketTime"}
+    monkeypatch.setitem(conftest.FAKE_INFO, "AAPL", info)
+    at = run_app()
+    assert "(last close)" in " ".join(c.value for c in at.caption)
 
 
 def test_tsx_ticker_in_cad(no_key):
     at = run_app("SHOP.TO")
-    assert {m.label: m.value for m in at.metric}["Current price"] == "100.00 CAD"
+    assert {m.label: m.value for m in at.metric}["Latest price"] == "100.00 CAD"
 
 
 def test_bad_ticker_shows_error(no_key):
@@ -63,9 +84,8 @@ def test_risk_flags_ok_case_has_no_yellow_flags(no_key):
     ok = " ".join(values(at.success))
     for name in ["Upcoming earnings", "Volatility", "Beta", "Drawdown"]:
         assert name in ok
-    # fresh news exists, but news is not a risk: the only yellow box is the disclaimer
-    assert [w for w in values(at.warning) if "Not financial advice" not in w] == []
-    assert not any("news" in w.lower() for w in values(at.warning))
+    # fresh news exists, but news is not a risk, and the disclaimer is neutral: no yellow boxes at all
+    assert values(at.warning) == []
 
 
 def test_risk_flags_warning_case(no_key):
@@ -131,6 +151,11 @@ def test_summary_button_gated_and_cached(with_key):
     assert '"news_scope": "company"' in msg
     assert "Apple headline costs" in msg and "Insiders trim stakes" in msg and "Why AAPL slipped" in msg
     assert "HSBC Sees Major" not in msg and "Meta Faces" not in msg
+    payload = json.loads(msg[len("<data>"):msg.index("</data>")])
+    assert payload["price_performance_past_year"]["return_1y_pct"] is not None      # 1y return fixed
+    assert payload["price"]["currency"] == "USD" and payload["price"]["quote_time"].endswith("PM EST")
+    assert [f["name"] for f in payload["risk_flags"]] == ["Upcoming earnings", "Volatility (1y)", "Beta",
+                                                          "Drawdown from 52-week high"]
     assert "Price is \\$200 and costs \\$5" in all_text(at)
     at.run()
     gen().click().run()
@@ -154,6 +179,14 @@ def test_chat_gets_same_filtered_headlines(with_key):
     at.chat_input[0].set_value("Any news?").run()
     system = with_key.calls[-1]["system"]
     assert '"news_scope": "company"' in system and "Apple headline costs" in system and "HSBC Sees Major" not in system
+
+
+def test_billing_error_message(with_key):
+    with_key.mode = "credit"
+    at = run_app()
+    next(b for b in at.button if "Generate" in b.label).click().run()
+    err = " ".join(values(at.error))
+    assert "Billing problem" in err and "out of API credits" in err and "Try again later" not in err
 
 
 def test_summary_error_friendly(with_key):

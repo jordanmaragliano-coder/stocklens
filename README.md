@@ -6,9 +6,10 @@ StockLens is a stock research dashboard built with Streamlit. Type a ticker, eit
 
 ## Features
 
-- **Price and chart:** current price, daily change, and an interactive closing-price chart (1mo, 3mo, 6mo, 1y, 5y) with a data table.
+- **Price and chart:** latest price, daily change, and a "Data as of …" timestamp (Yahoo quotes may be delayed ~15 min). There's also an interactive closing-price chart (1mo, 3mo, 6mo, 1y, 5y) with a data table.
+- **Metrics:** 1-month, 3-month, 6-month and 1-year returns, annualized volatility, max drawdown, and where the price sits in its 52-week range. These are computed from about 13 months of daily prices, separately from the chart period. yfinance's `period="1y"` starts the day after exactly one year ago, so a true 1-year return needs a little more history. Volatility and drawdown still use only the last 12 months.
 - **Key stats:** market cap, P/E, 52-week high/low, dividend yield, beta, volume, and the next earnings date.
-- **Risk flags:** rule-based checks with a clear WARNING / OK / NO DATA status and the actual number behind each one. Yellow WARNING boxes are only used for real risk signals:
+- **Risk flags:** rule-based checks with a clear WARNING / OK / NO DATA status and the actual number behind each one. Yellow boxes are used **only** for these risk warnings; the disclaimer and headlines use a neutral blue style:
 
   | Flag | Warning when | Constant in `risk.py` |
   |---|---|---|
@@ -34,8 +35,14 @@ Up to 8 relevant headlines are shown, with duplicates removed. If none pass, the
 
 ### How the AI stays grounded
 
-- The model gets **only** the data StockLens fetched: price, stats, computed metrics, earnings date and headline titles. Missing values are sent as `null`.
-- The system prompt tells it to use only that data and to say *"not available in the data"* instead of guessing. It may explain general concepts like P/E, but it must not state facts about the company from memory.
+- The model gets **only** the data StockLens fetched: price (with its currency and quote time), stats, computed metrics, risk-flag results, earnings date and filtered headline titles. Missing values are sent as `null`.
+- The summary and chat share the same rules (`GROUNDING_RULES`, `UNITS_RULES`, `HEADLINE_RULES`, `NO_DISCLAIMER_RULE` in `ai.py`):
+  - Use only the data, and say *"not available in the data"* instead of guessing.
+  - No outside benchmarks, such as market averages or "typical" levels. Comparisons must use values in the data, like the risk-flag thresholds or the 52-week range.
+  - Money is written with the data's currency code (e.g. "220.12 CAD"), never "$". P/E, beta and percentages never get a currency sign.
+  - Headlines are paraphrased closely, without added details (deals, partnerships, reasons).
+  - No disclaimers: the app shows its own. As a backup, `ai.strip_trailing_disclaimer` removes a disclaimer paragraph the model adds at the end anyway.
+- The chat may explain general concepts like P/E, but it must not state facts about the company or benchmark numbers from memory.
 - Buy/sell/hold advice, price predictions and price targets are forbidden in the system prompt. There is also a **code-level safety net** (`ai.is_advice_request`): obvious questions like "Should I buy TSLA?" get a polite refusal immediately, without calling the API.
 - The **"Data sent to the AI"** panel shows exactly what the model received, so you can fact-check every claim in its answers.
 
@@ -113,4 +120,5 @@ requirements-dev.txt      runtime + pytest
 - Data comes from Yahoo Finance via `yfinance`. It's unofficial, may be delayed, and can be rate-limited.
 - yfinance's news feed sometimes includes general market stories that aren't really about the selected company.
 - yfinance reports `dividendYield` already as a percentage (0.41 means 0.41%).
+- If your Anthropic account runs out of API credits, the app shows a "Billing problem" message. Add credits in the Anthropic Console under Plans & Billing.
 - Canadian stocks need the `.TO` suffix (e.g. `SHOP.TO`, `RY.TO`).

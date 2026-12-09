@@ -9,7 +9,7 @@ import streamlit as st
 import ai
 import risk
 from data import (
-    base_symbol, company_name_variants, compute_metrics, load_history, load_info, load_news, load_next_earnings,
+    base_symbol, company_name_variants, compute_metrics, load_history, load_info, load_metrics_history, load_news, load_next_earnings,
     select_headlines,
 )
 
@@ -53,6 +53,17 @@ def md_safe(text: str) -> str:
     return text.replace("$", "\\$")
 
 
+def fmt_quote_time(info: dict, recent: pd.DataFrame) -> str:
+    """Time of the last quote in the exchange's timezone, e.g. 'Dec 09, 2026 4:00 PM EST'."""
+    tz = info.get("exchangeTimezoneName") or "America/New_York"
+    try:
+        ts = pd.Timestamp(info["regularMarketTime"], unit="s", tz="UTC").tz_convert(tz)
+        hour = ts.strftime("%I").lstrip("0")  # portable "4" instead of "04" (%-I fails on Windows)
+        return ts.strftime(f"%b %d, %Y {hour}:%M %p %Z")
+    except Exception:  # noqa: BLE001 - missing/odd field: fall back to the last daily bar's date
+        return f"{recent.index[-1]:%b %d, %Y} (last close)"
+
+
 def fmt_pct(x) -> str:
     # yfinance's `dividendYield` is already a percentage (0.41 means 0.41%)
     return "N/A" if _missing(x) else f"{x:.2f}%"
@@ -90,7 +101,7 @@ try:
     with st.spinner(f"Loading {ticker}..."):
         hist = load_history(ticker, period)
         recent = load_history(ticker, "5d")
-        hist_1y = hist if period == "1y" else load_history(ticker, "1y")  # for metrics/flags
+        metrics_hist = load_metrics_history(ticker)  # ~13 months for metrics/flags, independent of the chart
         info = load_info(ticker)
 except Exception as e:  # noqa: BLE001 - want to catch everything yfinance throws
     st.error(f"Couldn't load data for **{ticker}**. Yahoo Finance may be down or rate-limiting. ({e})")
@@ -128,7 +139,9 @@ volume = info.get("volume") or info.get("regularMarketVolume")
 if _missing(volume):
     volume = float(recent["Volume"].iloc[-1])
 
-metrics = compute_metrics(hist_1y, info, price)
+metrics = compute_metrics(metrics_hist, info, price)
+quote_time = fmt_quote_time(info, recent)
+delay_min = info.get("exchangeDataDelayedBy") or 15
 
 # Only headlines about this company (or, if none, a few labelled as general market news).
 # The same list is shown on the page and sent to the AI.
@@ -141,7 +154,8 @@ st.header(name)
 st.caption(" · ".join(p for p in [ticker, exchange, currency] if p))
 
 delta = f"{change:+,.2f} ({change_pct:+.2f}%) today" if change is not None else None
-st.metric("Current price", fmt_price(price, currency), delta=delta)
+st.metric("Latest price", fmt_price(price, currency), delta=delta)
+st.caption(f"🕒 Data as of {quote_time} (Yahoo Finance). Quotes may be delayed ~{delay_min} min.")
 
 # --- Price chart ------------------------------------------------------------
 st.subheader(f"Closing price, {period}")
@@ -235,13 +249,13 @@ for n in headlines:
 # AI research summary
 # ---------------------------------------------------------------------------
 st.subheader(f"AI research summary · {level}")
-st.warning(DISCLAIMER, icon="ℹ️")
+st.info(DISCLAIMER, icon="ℹ️")  # neutral style: yellow is reserved for risk flags
 
 payload = ai.build_payload(
     ticker=ticker, name=name, currency=currency, exchange=exchange, price=price, prev_close=prev_close,
     change_pct=change_pct, info=info, metrics=metrics, news=headlines, news_is_general=news_is_general,
     next_earnings=next_earnings,
-    as_of=dt.date.today().isoformat(),
+    as_of=dt.date.today().isoformat(), quote_time=quote_time, risk_flags=flags,
 )
 system = ai.system_prompt(level)
 message = ai.user_message(payload)

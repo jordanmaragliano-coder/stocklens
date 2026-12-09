@@ -154,7 +154,7 @@ def test_next_earnings_falls_back_to_get_earnings_dates(monkeypatch):
 
 
 def test_compute_metrics():
-    hist = fake_history("SHOP.TO", "1y")
+    hist = data.load_metrics_history("SHOP.TO")
     info = {"fiftyTwoWeekHigh": 160.0, "fiftyTwoWeekLow": 90.0}
     m = data.compute_metrics(hist, info, 100.0)
     assert m["pct_below_52w_high"] == 37.5            # 1 - 100/160
@@ -163,6 +163,37 @@ def test_compute_metrics():
     assert m["max_drawdown_1y_pct"] < 0
     for k in ("return_1mo_pct", "return_3mo_pct", "return_6mo_pct", "return_1y_pct"):
         assert m[k] is not None
+
+
+def test_1y_return_needs_more_than_period_1y():
+    """Regression: yfinance's period="1y" starts the day AFTER exactly one year ago, so there is no close
+    on/before that date and the 1-year return came out null (AAPL, TSLA). The metrics history fixes it."""
+    yf_1y = fake_history("AAPL", "1y")
+    assert yf_1y.index[0].date() > TODAY - dt.timedelta(days=365)                 # one day short
+    assert data.compute_metrics(yf_1y, {}, None)["return_1y_pct"] is None         # the bug
+
+    hist = data.load_metrics_history("AAPL")
+    assert hist.index[0].date() <= TODAY - dt.timedelta(days=data.METRICS_LOOKBACK_DAYS - 7)
+    m = data.compute_metrics(hist, {}, None)
+    assert m["return_1y_pct"] is not None                                          # fixed
+    one_year_ago = (pd.Timestamp(TODAY) - pd.DateOffset(years=1)).date()
+    base = dt.date.fromisoformat(m["return_1y_base_date"])
+    assert one_year_ago - dt.timedelta(days=4) <= base <= one_year_ago             # last close on/before 1y ago
+    close = hist["Close"]
+    expected = round((close.iloc[-1] / close[close.index.date <= one_year_ago].iloc[-1] - 1) * 100, 2)
+    assert m["return_1y_pct"] == expected
+
+
+def test_risk_metrics_only_use_last_year():
+    """Extra history is only for the 1y return: volatility/drawdown/52w fallback stay 1-year metrics."""
+    hist = data.load_metrics_history("AAPL").copy()
+    crash_day = hist.index[3]                             # ~13 months ago, outside the last year
+    hist.loc[crash_day, ["Close", "Low"]] = 1.0
+    m_with = data.compute_metrics(hist, {}, None)
+    m_without = data.compute_metrics(hist.drop(index=hist.index[:10]), {}, None)
+    assert m_with["max_drawdown_1y_pct"] == m_without["max_drawdown_1y_pct"]
+    assert m_with["annualized_volatility_pct"] == m_without["annualized_volatility_pct"]
+    assert m_with["position_in_52w_range_pct"] == m_without["position_in_52w_range_pct"]
 
 
 def test_compute_metrics_short_or_empty_history():

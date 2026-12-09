@@ -26,6 +26,7 @@ import ai  # noqa: E402
 # Fake yfinance
 # ---------------------------------------------------------------------------
 TODAY = dt.date.today()
+QUOTE_TS = int(dt.datetime(2026, 12, 9, 21, 0, tzinfo=dt.timezone.utc).timestamp())  # 4:00 PM EST
 NOW = dt.datetime.now(dt.timezone.utc)
 
 FAKE_INFO = {
@@ -34,12 +35,14 @@ FAKE_INFO = {
         "regularMarketPrice": 200.0, "regularMarketPreviousClose": 196.0,
         "marketCap": 3_000_000_000_000, "trailingPE": 30.5, "fiftyTwoWeekHigh": 210.0, "fiftyTwoWeekLow": 150.0,
         "dividendYield": 0.45, "beta": 1.1, "volume": 50_000_000,
+        "regularMarketTime": QUOTE_TS, "exchangeTimezoneName": "America/New_York", "exchangeDataDelayedBy": 15,
     },
     "SHOP.TO": {  # deliberately risky: high beta, far below 52w high, earnings soon
         "currency": "CAD", "longName": "Shopify Inc.", "fullExchangeName": "Toronto",
         "regularMarketPrice": 100.0, "regularMarketPreviousClose": 104.0,
         "marketCap": 130_000_000_000, "trailingPE": 95.0, "fiftyTwoWeekHigh": 160.0, "fiftyTwoWeekLow": 90.0,
         "dividendYield": None, "beta": 2.7, "volume": 1_500_000,
+        "regularMarketTime": QUOTE_TS, "exchangeTimezoneName": "America/Toronto", "exchangeDataDelayedBy": 15,
     },
 }
 FAKE_EARNINGS = {"AAPL": TODAY + dt.timedelta(days=50), "SHOP.TO": TODAY + dt.timedelta(days=5)}
@@ -80,11 +83,14 @@ PERIOD_OFFSETS = {"5d": pd.DateOffset(days=7), "1mo": pd.DateOffset(months=1), "
                   "6mo": pd.DateOffset(months=6), "1y": pd.DateOffset(years=1), "5y": pd.DateOffset(years=5)}
 
 
-def fake_history(ticker: str, period: str) -> pd.DataFrame:
+def fake_history(ticker: str, period: str | None = None, start: str | None = None) -> pd.DataFrame:
+    """Like yfinance: period="1y" starts the day AFTER exactly one year ago (so a strict 1y return is impossible);
+    start="YYYY-MM-DD" starts on that date."""
     if ticker not in FAKE_INFO:
         return pd.DataFrame()
     end = pd.Timestamp(TODAY)
-    idx = pd.bdate_range(end - PERIOD_OFFSETS[period], end, tz="America/New_York")
+    first = pd.Timestamp(start) if start else end - PERIOD_OFFSETS[period] + pd.Timedelta(days=1)
+    idx = pd.bdate_range(first, end, tz="America/New_York")
     t = np.arange(len(idx))
     base = FAKE_INFO[ticker]["regularMarketPrice"]
     wiggle = 0.03 if ticker == "AAPL" else 0.08
@@ -103,8 +109,8 @@ class FakeTicker:
     def info(self):
         return dict(FAKE_INFO.get(self.ticker, {"trailingPegRatio": None}))
 
-    def history(self, period="1mo", **kwargs):
-        return fake_history(self.ticker, period)
+    def history(self, period="1mo", start=None, **kwargs):
+        return fake_history(self.ticker, None if start else period, start)
 
     @property
     def news(self):
@@ -155,6 +161,13 @@ class FakeClaude:
             raise anthropic.AuthenticationError("bad key", response=httpx2.Response(401, request=req), body=None)
         if self.mode == "ratelimit":
             raise anthropic.RateLimitError("slow down", response=httpx2.Response(429, request=req), body=None)
+        if self.mode == "credit":  # the exact error the API returns when the account has no credits
+            msg = "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."
+            raise anthropic.BadRequestError(msg, response=httpx2.Response(400, request=req),
+                                            body={"type": "error", "error": {"type": "invalid_request_error", "message": msg}})
+        if self.mode == "bad_request":
+            raise anthropic.BadRequestError("bad", response=httpx2.Response(400, request=req),
+                                            body={"type": "error", "error": {"type": "invalid_request_error", "message": "max_tokens: too large"}})
         if self.mode == "conn":
             raise anthropic.APIConnectionError(request=req)
         if self.mode == "refusal":

@@ -11,6 +11,9 @@ import streamlit as st
 import yfinance as yf
 
 TRADING_DAYS_PER_YEAR = 252
+# Metrics use ~13 months of history: yfinance's period="1y" starts the day AFTER exactly one year ago,
+# so there is no close on/before that date and the 1-year return would be missing.
+METRICS_LOOKBACK_DAYS = 400
 
 
 # ---------------------------------------------------------------------------
@@ -24,6 +27,13 @@ def load_info(ticker: str) -> dict:
 @st.cache_data(ttl=300, show_spinner=False)
 def load_history(ticker: str, period: str) -> pd.DataFrame:
     return yf.Ticker(ticker).history(period=period, auto_adjust=False)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_metrics_history(ticker: str) -> pd.DataFrame:
+    """~13 months of daily prices for the metrics (independent of the chart period)."""
+    start = dt.date.today() - dt.timedelta(days=METRICS_LOOKBACK_DAYS)
+    return yf.Ticker(ticker).history(start=start.isoformat(), auto_adjust=False)
 
 
 NEWS_FETCH_COUNT = 25      # raw headlines requested from Yahoo (before filtering)
@@ -237,17 +247,22 @@ def _num(x) -> float | None:
     return None if math.isnan(f) or math.isinf(f) else f
 
 
-def compute_metrics(hist_1y: pd.DataFrame, info: dict, price: float | None) -> dict:
-    """Performance/risk metrics from ~1 year of daily closes. Missing -> None."""
+def compute_metrics(hist: pd.DataFrame, info: dict, price: float | None) -> dict:
+    """Performance/risk metrics from daily closes (pass ~13 months, see load_metrics_history). Missing -> None.
+
+    Returns use the last close on/before exactly N months/years ago. Volatility, max drawdown and the
+    fallback 52-week high/low use only the last 1 year, even if more history is passed in.
+    """
     m: dict = {
         "return_1mo_pct": None, "return_3mo_pct": None, "return_6mo_pct": None, "return_1y_pct": None,
+        "return_1y_base_date": None,
         "annualized_volatility_pct": None, "max_drawdown_1y_pct": None,
         "pct_below_52w_high": None, "position_in_52w_range_pct": None,
         "history_start": None, "history_end": None,
     }
-    if hist_1y is None or hist_1y.empty or "Close" not in hist_1y:
+    if hist is None or hist.empty or "Close" not in hist:
         return m
-    close = hist_1y["Close"].dropna()
+    close = hist["Close"].dropna()
     if close.empty:
         return m
 
@@ -260,17 +275,22 @@ def compute_metrics(hist_1y: pd.DataFrame, info: dict, price: float | None) -> d
         past = close[close.index <= end - offset]
         if not past.empty:  # only if we really have data that far back
             m[key] = round((last / past.iloc[-1] - 1) * 100, 2)
+            if key == "return_1y_pct":
+                m["return_1y_base_date"] = str(past.index[-1].date())
 
-    returns = close.pct_change().dropna()
+    year = hist[hist.index > end - pd.DateOffset(years=1)]
+    close_1y = close[close.index > end - pd.DateOffset(years=1)]
+
+    returns = close_1y.pct_change().dropna()
     if len(returns) >= 20:
         m["annualized_volatility_pct"] = round(returns.std() * math.sqrt(TRADING_DAYS_PER_YEAR) * 100, 2)
 
-    drawdown = close / close.cummax() - 1
+    drawdown = close_1y / close_1y.cummax() - 1
     m["max_drawdown_1y_pct"] = round(drawdown.min() * 100, 2)
 
     price = _num(price) or _num(last)
-    hi = _num(info.get("fiftyTwoWeekHigh")) or _num(hist_1y["High"].max() if "High" in hist_1y else close.max())
-    lo = _num(info.get("fiftyTwoWeekLow")) or _num(hist_1y["Low"].min() if "Low" in hist_1y else close.min())
+    hi = _num(info.get("fiftyTwoWeekHigh")) or _num(year["High"].max() if "High" in year else close_1y.max())
+    lo = _num(info.get("fiftyTwoWeekLow")) or _num(year["Low"].min() if "Low" in year else close_1y.min())
     if price and hi:
         m["pct_below_52w_high"] = round((1 - price / hi) * 100, 2)
     if price and hi and lo and hi > lo:

@@ -21,4 +21,4 @@ def test_live_ticker(no_key, ticker, currency):
     at.run()
     at.sidebar.text_input[0].set_value(ticker).run()
     assert not at.exception
-    assert currency in {m.label: m.value for m in at.metric}["Current price"]
+    assert currency in {m.label: m.value for m in at.metric}["Latest price"]
