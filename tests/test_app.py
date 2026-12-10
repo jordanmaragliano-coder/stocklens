@@ -72,10 +72,17 @@ def test_bad_ticker_shows_error(no_key):
     assert not at.metric
 
 
-def test_yfinance_failure_shows_error(no_key, monkeypatch):
+def test_yfinance_failure_shows_warning(no_key, monkeypatch):
+    import data
+
+    def blocked(ticker, params):
+        raise data.DataUnavailable("blocked")
+
     monkeypatch.setattr(yfinance, "Ticker", BrokenTicker)
+    monkeypatch.setattr(data, "_chart_json", blocked)
     at = run_app()
-    assert any("Couldn't load data" in e for e in values(at.error))
+    assert any("Couldn't load market data right now" in w for w in values(at.warning))
+    assert not at.metric
 
 
 # --- risk flags + headlines ---------------------------------------------------

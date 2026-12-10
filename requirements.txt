@@ -1,6 +1,6 @@
-# Runtime dependencies (used by Streamlit Community Cloud). Lower bounds = versions StockLens was tested with.
 streamlit>=1.68
 yfinance>=1.8
+curl_cffi>=0.7
 pandas>=2.2
 plotly>=6.0
 anthropic>=2.19

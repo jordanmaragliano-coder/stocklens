@@ -135,9 +135,23 @@ class BrokenTicker:
         raise ConnectionError("simulated network failure")
 
 
+def fake_download(tickers, period=None, start=None, **kwargs):
+    """Stands in for yf.download: same data as the (possibly patched) yfinance.Ticker, so tests never hit the net."""
+    return yfinance.Ticker(tickers).history(period=period, start=start)
+
+
+NOT_FOUND_CHART = {"result": None, "error": {"code": "Not Found", "description": "No data found, symbol may be delisted"}}
+
+
 @pytest.fixture(autouse=True)
 def fake_yf(monkeypatch):
+    import data  # noqa: PLC0415
+
     monkeypatch.setattr(yfinance, "Ticker", FakeTicker)
+    monkeypatch.setattr(yfinance, "download", fake_download)
+    # Offline by default: Yahoo's chart endpoint "doesn't know" any symbol the fake yfinance doesn't know, and no sleeping.
+    monkeypatch.setattr(data, "_chart_json", lambda ticker, params: NOT_FOUND_CHART)
+    monkeypatch.setattr(data, "_sleep", lambda seconds: None)
     st.cache_data.clear()
     yield
     st.cache_data.clear()

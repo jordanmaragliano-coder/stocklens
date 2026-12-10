@@ -9,6 +9,7 @@ import streamlit as st
 import ai
 import risk
 from data import (
+    DataUnavailable,
     base_symbol, company_name_variants, compute_metrics, load_history, load_info, load_metrics_history, load_news, load_next_earnings,
     select_headlines,
 )
@@ -103,6 +104,9 @@ try:
         recent = load_history(ticker, "5d")
         metrics_hist = load_metrics_history(ticker)  # ~13 months for metrics/flags, independent of the chart
         info = load_info(ticker)
+except DataUnavailable:
+    st.warning("Couldn't load market data right now, try again in a minute.")
+    st.stop()
 except Exception as e:  # noqa: BLE001 - want to catch everything yfinance throws
     st.error(f"Couldn't load data for **{ticker}**. Yahoo Finance may be down or rate-limiting. ({e})")
     st.stop()
@@ -127,6 +131,9 @@ price = info.get("regularMarketPrice") or info.get("currentPrice")
 prev_close = info.get("regularMarketPreviousClose") or info.get("previousClose")
 if _missing(price):
     price = float(recent["Close"].iloc[-1])
+if _missing(price):  # should not happen (history is validated), but never show N/A / nan as if it were data
+    st.warning("Couldn't load market data right now, try again in a minute.")
+    st.stop()
 if _missing(prev_close) and len(recent) >= 2:
     prev_close = float(recent["Close"].iloc[-2])
 

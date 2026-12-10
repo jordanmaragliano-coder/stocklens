@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 import re
+import time
 
 import pandas as pd
 import streamlit as st
@@ -18,22 +19,186 @@ METRICS_LOOKBACK_DAYS = 400
 
 # ---------------------------------------------------------------------------
 # Raw fetches (cached for 5 minutes)
+#
+# Yahoo often blocks / rate-limits the shared IPs of cloud hosts, and then yfinance quietly returns empty or
+# all-NaN frames instead of raising. So every price fetch is validated and goes through a fallback chain:
+#   1. yf.Ticker().history   2. yf.download   3. Yahoo's public chart endpoint called directly with curl_cffi
+#      (browser impersonation; query1 then query2), with a retry + backoff round in between.
+# If everything fails we raise DataUnavailable (st.cache_data does not cache exceptions, so the next rerun
+# tries again instead of serving a cached empty result for 5 minutes) and the app shows a friendly warning.
 # ---------------------------------------------------------------------------
+class DataUnavailable(Exception):
+    """Market data could not be loaded from any source (blocked, rate-limited or offline)."""
+
+
+class SymbolNotFound(Exception):
+    """Yahoo answered definitively that this symbol doesn't exist."""
+
+
+FETCH_ROUNDS = 2                  # full passes over the fallback chain
+RETRY_BACKOFF_SECONDS = 1.0       # sleep before round n+1 is BACKOFF * n
+CHART_HOSTS = ("query1.finance.yahoo.com", "query2.finance.yahoo.com")
+CHART_TIMEOUT_SECONDS = 10
+_PRICE_COLUMNS = ["Open", "High", "Low", "Close", "Volume"]
+_sleep = time.sleep               # indirection so tests don't really sleep
+
+
+def clean_history(df) -> pd.DataFrame:
+    """A usable price frame (Open/High/Low/Close/Volume, rows with a real Close only), or an empty frame.
+
+    Handles the cloud failure modes: None, empty, missing Close column, all-NaN rows, MultiIndex columns.
+    """
+    if not isinstance(df, pd.DataFrame) or df.empty:
+        return pd.DataFrame()
+    if isinstance(df.columns, pd.MultiIndex):  # yf.download can return (field, ticker) columns
+        df = df.copy()
+        df.columns = df.columns.get_level_values(0)
+    if "Close" not in df.columns:
+        return pd.DataFrame()
+    df = df[df["Close"].notna()]
+    for col in _PRICE_COLUMNS:  # Volume etc. may be missing; keep the app's column access safe
+        if col not in df.columns:
+            df = df.assign(**{col: float("nan")})
+    return df
+
+
+def _history_via_ticker(ticker: str, period: str | None, start: str | None) -> pd.DataFrame:
+    t = yf.Ticker(ticker)
+    return t.history(start=start, auto_adjust=False) if start else t.history(period=period, auto_adjust=False)
+
+
+def _history_via_download(ticker: str, period: str | None, start: str | None) -> pd.DataFrame:
+    kwargs = {"start": start} if start else {"period": period}
+    return yf.download(ticker, auto_adjust=False, progress=False, threads=False, **kwargs)
+
+
+def _chart_json(ticker: str, params: dict) -> dict | None:
+    """Raw JSON from Yahoo's chart endpoint (no API key), via curl_cffi with browser impersonation.
+
+    Returns the parsed "chart" object. A 404 "Not Found" is returned as such (the symbol really doesn't exist).
+    Raises on network errors / blocks / non-JSON, so callers can try the next host.
+    """
+    from curl_cffi import requests as curl_requests  # installed with yfinance; imported lazily
+
+    last_error: Exception | None = None
+    for host in CHART_HOSTS:
+        try:
+            resp = curl_requests.get(
+                f"https://{host}/v8/finance/chart/{ticker}", params=params,
+                impersonate="chrome", timeout=CHART_TIMEOUT_SECONDS,
+            )
+            chart = (resp.json() or {}).get("chart") or {}
+            if chart.get("result"):
+                return chart
+            if (chart.get("error") or {}).get("code") == "Not Found":
+                return chart
+            last_error = RuntimeError(f"HTTP {resp.status_code}: {chart.get('error') or 'empty chart result'}")
+        except Exception as e:  # noqa: BLE001
+            last_error = e
+    raise DataUnavailable(f"Yahoo chart endpoint unavailable ({last_error})")
+
+
+def _chart_params(period: str | None, start: str | None) -> dict:
+    if start:
+        p1 = int(pd.Timestamp(start, tz="UTC").timestamp())
+        return {"period1": p1, "period2": int(time.time()) + 86400, "interval": "1d"}
+    return {"range": period or "1mo", "interval": "1d"}
+
+
+def parse_chart_history(chart: dict) -> pd.DataFrame:
+    """Chart JSON -> a yfinance-shaped frame (tz-aware daily index, Open/High/Low/Close/Volume)."""
+    result = ((chart or {}).get("result") or [None])[0]
+    if not result or not result.get("timestamp"):
+        return pd.DataFrame()
+    quote = ((result.get("indicators") or {}).get("quote") or [{}])[0]
+    tz = (result.get("meta") or {}).get("exchangeTimezoneName") or "UTC"
+    index = pd.to_datetime(result["timestamp"], unit="s", utc=True).tz_convert(tz).normalize()
+    columns = {}
+    for col in _PRICE_COLUMNS:
+        values = quote.get(col.lower())
+        ok = isinstance(values, list) and len(values) == len(index)
+        columns[col] = pd.to_numeric(pd.Series(values, dtype="object"), errors="coerce").to_numpy() if ok else float("nan")
+    df = pd.DataFrame(columns, index=index)
+    return clean_history(df[~df.index.duplicated(keep="last")])
+
+
+def _history_via_chart(ticker: str, period: str | None, start: str | None) -> pd.DataFrame:
+    chart = _chart_json(ticker, _chart_params(period, start))
+    if not chart.get("result") and (chart.get("error") or {}).get("code") == "Not Found":
+        raise SymbolNotFound(ticker)
+    return parse_chart_history(chart)
+
+
+def fetch_history(ticker: str, period: str | None = None, start: str | None = None) -> pd.DataFrame:
+    """Daily price history with retries and fallbacks. Returns an empty frame only if Yahoo's chart endpoint
+    says the symbol doesn't exist; raises DataUnavailable if no source could answer."""
+    for attempt in range(FETCH_ROUNDS):
+        if attempt:
+            _sleep(RETRY_BACKOFF_SECONDS * attempt)
+        for source in (_history_via_ticker, _history_via_download, _history_via_chart):
+            try:
+                df = clean_history(source(ticker, period, start))
+            except SymbolNotFound:
+                return pd.DataFrame()  # genuine unknown ticker: the app shows "No data found"
+            except Exception:  # noqa: BLE001 - any other failure just moves us to the next source
+                continue
+            if not df.empty:
+                return df
+    raise DataUnavailable(f"No price data for {ticker} from Yahoo Finance")
+
+
+def info_from_chart(ticker: str) -> dict:
+    """Minimal 'info' (price, currency, name, 52-week range...) from the chart endpoint's meta block. {} on failure."""
+    try:
+        chart = _chart_json(ticker, {"range": "5d", "interval": "1d"})
+        meta = ((chart or {}).get("result") or [{}])[0].get("meta") or {}
+    except Exception:  # noqa: BLE001
+        return {}
+    keep = ("currency", "longName", "shortName", "fullExchangeName", "exchangeName", "regularMarketPrice",
+            "regularMarketTime", "exchangeTimezoneName", "fiftyTwoWeekHigh", "fiftyTwoWeekLow",
+            "regularMarketVolume")
+    info = {k: meta[k] for k in keep if meta.get(k) is not None}
+    # Previous close = last daily close BEFORE the quote's trading day (meta's chartPreviousClose is the close
+    # before the whole 5-day range, which would give a wrong "today" change).
+    try:
+        bars = parse_chart_history(chart)["Close"]
+        day = pd.Timestamp(meta["regularMarketTime"], unit="s", tz="UTC").tz_convert(bars.index.tz).normalize()
+        earlier = bars[bars.index < day]
+        if not earlier.empty:
+            info["regularMarketPreviousClose"] = float(earlier.iloc[-1])
+    except Exception:  # noqa: BLE001 - optional extra
+        pass
+    if "exchangeName" in info:
+        info["exchange"] = info.pop("exchangeName")
+    return info
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def load_info(ticker: str) -> dict:
-    return yf.Ticker(ticker).info or {}
+    """Quote/fundamentals dict. Never raises; if yfinance's info is empty/blocked, falls back to the chart meta."""
+    info: dict = {}
+    for attempt in range(FETCH_ROUNDS):
+        if attempt:
+            _sleep(RETRY_BACKOFF_SECONDS * attempt)
+        try:
+            info = yf.Ticker(ticker).info or {}
+        except Exception:  # noqa: BLE001
+            info = {}
+        if info.get("regularMarketPrice") or info.get("currentPrice"):
+            return info
+    return {**info_from_chart(ticker), **{k: v for k, v in info.items() if v is not None}}
 
 
 @st.cache_data(ttl=300, show_spinner=False)
 def load_history(ticker: str, period: str) -> pd.DataFrame:
-    return yf.Ticker(ticker).history(period=period, auto_adjust=False)
+    return fetch_history(ticker, period=period)
 
 
 @st.cache_data(ttl=300, show_spinner=False)
 def load_metrics_history(ticker: str) -> pd.DataFrame:
     """~13 months of daily prices for the metrics (independent of the chart period)."""
     start = dt.date.today() - dt.timedelta(days=METRICS_LOOKBACK_DAYS)
-    return yf.Ticker(ticker).history(start=start.isoformat(), auto_adjust=False)
+    return fetch_history(ticker, start=start.isoformat())
 
 
 NEWS_FETCH_COUNT = 25      # raw headlines requested from Yahoo (before filtering)
