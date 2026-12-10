@@ -57,14 +57,18 @@ def test_format_value(value, kind, expected):
 
 
 def test_payload_section_shape_and_currency():
-    p = f.payload_section(FULL, "USD")
+    p = f.payload_section(FULL)
     assert set(p) == {"currency_of_money_values", "units_note", "growth_note", "valuation", "profitability",
                       "growth", "balance_sheet"}
     assert p["currency_of_money_values"] == "USD"
     assert p["balance_sheet"]["debt_to_equity_ratio"] == 1.5
+    assert p["balance_sheet"]["total_debt"] == "100B USD"              # money as a string with its currency
     # financial statements in another currency (e.g. a TSX listing that reports in USD)
-    assert f.payload_section({"financialCurrency": "USD"}, "CAD")["currency_of_money_values"] == "USD"
-    assert f.payload_section({}, "")["currency_of_money_values"] is None
+    assert f.payload_section({"financialCurrency": "USD"})["currency_of_money_values"] == "USD"
+    # unknown statement currency: say so, never borrow the quote currency
+    unknown = f.payload_section({"totalDebt": 188_000_000})
+    assert unknown["currency_of_money_values"] == "not reported"
+    assert unknown["balance_sheet"]["total_debt"] == "188M (currency not reported)"
 
 
 # --- analyst views ------------------------------------------------------------------
@@ -110,7 +114,7 @@ def test_analyst_counts_from_different_sources_are_kept_apart():
 
 # --- growth is past data, ratios are readable, cards fit ------------------------------------------
 def test_growth_is_labelled_as_past_yoy_change_not_forecast():
-    p = f.payload_section(FULL, "USD")
+    p = f.payload_section(FULL)
     assert set(p["growth"]) == {"revenue_growth_last_quarter_yoy_pct", "earnings_growth_last_quarter_yoy_pct"}
     assert "PAST" in p["growth_note"] and "same quarter a year earlier" in p["growth_note"]
     assert "not expected, projected or forecast" in p["growth_note"]

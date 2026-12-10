@@ -270,6 +270,11 @@ def load_benchmark_valuation(benchmark_symbol: str) -> dict:
     if proxy:
         try:
             pe = data._num(data.load_info(proxy).get("trailingPE"))
+            if pe is None:   # .info blocked (e.g. on cloud hosts): try Yahoo quoteSummary directly
+                import company_data  # noqa: PLC0415 - optional layer, imported lazily
+
+                result, _ = company_data._run_layer("quoteSummary", proxy, company_data._quote_summary, proxy)
+                pe = data._num((result or ({},))[0].get("trailingPE"))
         except Exception:  # noqa: BLE001
             pe = None
     return {"proxy_etf": proxy, "trailing_pe": round(pe, 2) if pe else None}

@@ -36,7 +36,8 @@ def test_payload_currency_next_to_money_values():
     p = _payload("CAD")
     assert p["currency"] == "CAD"
     assert p["price"]["currency"] == "CAD" and p["price"]["latest_price"] == 200.0
-    assert p["key_stats"]["currency_of_money_values"] == "CAD"
+    assert p["key_stats"]["currency_of_prices"] == "CAD"
+    assert p["key_stats"]["market_cap"] == "3.00T CAD"                  # big money: one string with its currency
     assert p["price"]["quote_time"] == "Dec 09, 2026 4:00 PM EST"
     assert "current_price" not in p["price"]                    # renamed: data isn't real-time
 
@@ -99,7 +100,7 @@ def test_prompts_have_units_headline_benchmark_and_no_disclaimer_rules(prompt):
 @pytest.mark.parametrize("prompt", [ai.system_prompt(l) for l in ai.LEVELS] + [ai.CHAT_SYSTEM_PROMPT])
 def test_prompt_examples_use_no_real_ticker_numbers(prompt):
     # examples must be obvious placeholders so they can't leak into another stock's summary
-    assert set(re.findall(r"\d+\.\d+", prompt)) <= {"123.45", "25.0"}
+    assert set(re.findall(r"\d+\.\d+", prompt)) <= {"123.45", "25.0", "12.3"}
     assert "each $1" not in prompt                               # old P/E example read like dollars
 
 
@@ -299,7 +300,7 @@ def test_prompts_have_analyst_rules_and_allowed_benchmarks(prompt):
     assert "third-party analyst opinions" in prompt and "never turn them into your own view" in prompt
     assert "Never add the two counts together" in prompt                  # targets vs rating breakdown
     assert "performance_vs_benchmark" in prompt and "Comparisons are allowed ONLY against values in" in prompt
-    assert "fundamentals.currency_of_money_values" in prompt
+    assert '"12.3B USD"' in prompt and "(currency not reported)" in prompt     # money strings kept as given
 
 
 def test_summary_uses_bigger_token_budget_than_chat(fake_claude):

@@ -9,6 +9,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 import ai
+import company_data
 import fundamentals
 import market
 import risk
@@ -18,7 +19,7 @@ from data import (
     base_symbol, company_name_variants, compute_metrics, load_history, load_info, load_metrics_history, load_news,
     load_next_earnings, load_recommendations, select_headlines,
 )
-from formatting import fmt_big, fmt_num, fmt_pct, fmt_price, fmt_quote_time, md_safe, missing
+from formatting import fmt_big, fmt_compact, fmt_num, fmt_pct, fmt_price, fmt_quote_time, md_safe, missing
 from views.common import DISCLAIMER, stock_button
 
 PERIODS = ["1mo", "3mo", "6mo", "1y", "5y"]
@@ -73,7 +74,7 @@ def _benchmark_close(symbol: str) -> pd.Series | None:
 # ---------------------------------------------------------------------------
 # Tabs
 # ---------------------------------------------------------------------------
-def _overview(ticker, info, currency, volume, next_earnings, metrics):
+def _overview(ticker, info, currency, volume, next_earnings, metrics, company):
     period = st.radio("Chart period", PERIODS, index=PERIODS.index("6mo"), horizontal=True, key="period")
     try:
         hist = load_history(ticker, period)
@@ -98,19 +99,66 @@ def _overview(ticker, info, currency, volume, next_earnings, metrics):
             st.dataframe(table.iloc[::-1], width="stretch")
 
     st.markdown("#### Key stats")
-    stats = [
-        ("Market cap", fmt_big(info.get("marketCap"), currency), "Total value of all shares."),
-        ("P/E (trailing)", fmt_num(info.get("trailingPE")), "Price ÷ last 12 months of earnings per share."),
-        ("52-week high", fmt_price(info.get("fiftyTwoWeekHigh"), currency), "Highest price in the past year."),
-        ("52-week low", fmt_price(info.get("fiftyTwoWeekLow"), currency), "Lowest price in the past year."),
-        ("Dividend yield", fmt_pct(info.get("dividendYield")), "Yearly dividends as a % of the price."),
-        ("Beta", fmt_num(info.get("beta")), "How much it tends to move vs the market (1 = same)."),
-        ("Volume", fmt_big(volume), "Shares traded in the latest session."),
-        ("Next earnings", f"{next_earnings:%b %d, %Y}" if next_earnings else "N/A", "Next scheduled results."),
-    ]
+    qt = company.quote_type
+    a_type = f"{'an' if company.type_name[0].lower() in 'aeiou' else 'a'} {company.type_name}"   # "an ETF"
+    na_type = f"n/a for {a_type}"
+    hi_lo = [("52-week high", fmt_price(info.get("fiftyTwoWeekHigh"), currency), "Highest price in the past year.",
+              "fiftyTwoWeekHigh"),
+             ("52-week low", fmt_price(info.get("fiftyTwoWeekLow"), currency), "Lowest price in the past year.",
+              "fiftyTwoWeekLow")]
+    if qt == company_data.ETF:
+        y = info.get("yield")
+        stats = [
+            ("Total assets", fmt_big(info.get("totalAssets"), currency), "Money invested in the fund.", "totalAssets"),
+            ("P/E of holdings", fmt_num(info.get("trailingPE")), "Price ÷ earnings of the stocks the fund holds.",
+             "trailingPE"),
+            *hi_lo,
+            ("Yield", fmt_pct(y * 100 if not missing(y) else None), "Distributions over the past year as a % of "
+             "the price.", "yield"),
+            ("Expense ratio", fmt_pct(info.get("netExpenseRatio")), "Yearly fund fee as a % of the money invested.",
+             "netExpenseRatio"),
+            ("Volume", fmt_big(volume), "Shares traded in the latest session.", None),
+            ("Next earnings", na_type, "Funds don't report earnings.", None),
+        ]
+    elif qt == company_data.CRYPTO:
+        stats = [
+            ("Market cap", fmt_big(info.get("marketCap"), currency), "Price × coins in circulation.", "marketCap"),
+            ("Circulating supply", fmt_compact(info.get("circulatingSupply")), "Coins in circulation.",
+             "circulatingSupply"),
+            *hi_lo,
+            ("24h volume", fmt_big(info.get("volume24Hr") or volume, currency), "Value traded in the past day.",
+             "volume24Hr"),
+            ("P/E", na_type, "A coin has no earnings.", None),
+            ("Dividend yield", na_type, "A coin pays no dividends.", None),
+            ("Beta", na_type, "StockLens computes beta for stocks only.", None),
+        ]
+    elif company.is_company:
+        stats = [
+            ("Market cap", fmt_big(info.get("marketCap"), currency), "Total value of all shares.", "marketCap"),
+            ("P/E (trailing)", fmt_num(info.get("trailingPE")), "Price ÷ last 12 months of earnings per share.",
+             "trailingPE"),
+            *hi_lo,
+            ("Dividend yield", fmt_pct(info.get("dividendYield")), "Yearly dividends as a % of the price.",
+             "dividendYield"),
+            ("Beta", fmt_num(info.get("beta")), "How much it tends to move vs the market (1 = same).", "beta"),
+            ("Volume", fmt_big(volume), "Shares traded in the latest session.", None),
+            ("Next earnings", f"{next_earnings:%b %d, %Y}" if next_earnings else "N/A", "Next scheduled results.",
+             None),
+        ]
+    else:   # index, currency, futures...
+        stats = [*hi_lo, ("Volume", fmt_big(volume), "Traded in the latest session.", None)]
     cols = st.columns(4)
-    for i, (label, value, help_text) in enumerate(stats):
-        cols[i % 4].metric(label, value, help=help_text, border=True)
+    for i, (label, value, help_text, key) in enumerate(stats):
+        note = company.source_note(key) if key and value not in ("N/A",) else None
+        if key and value == "N/A" and company.reasons.get(key):
+            note = f"Not available: {company.reasons[key]}."
+        cols[i % 4].metric(label, value, help=help_text + (f"\n\n{note}" if note else ""), border=True)
+    notes = [f"{label}: {company.source_note(key).removeprefix('Source: ')}" for label, value, _h, key in stats
+             if key and value != "N/A" and company.source_note(key)]
+    if notes:
+        st.caption("Source of computed values · " + " · ".join(notes))
+    if not company.is_company and qt not in (company_data.ETF, company_data.CRYPTO):
+        st.caption(f"Company stats (market cap, P/E, dividends, beta, earnings) don't apply to {a_type}.")
 
     st.markdown("#### Returns")
     returns = [("1 month", "return_1mo_pct"), ("3 months", "return_3mo_pct"), ("6 months", "return_6mo_pct"),
@@ -120,24 +168,60 @@ def _overview(ticker, info, currency, volume, next_earnings, metrics):
         col.metric(f"Return, {label}", fmt_pct(metrics.get(key), signed=True), border=True)
 
 
-def _fundamentals(info, currency, analyst):
-    quote_type = (info.get("quoteType") or "").upper()
-    if quote_type in NON_COMPANY_TYPES:
-        st.info(f"This is {NON_COMPANY_TYPES[quote_type]} rather than a company, so most company fundamentals "
-                "don't apply and show as N/A.", icon="ℹ️")
-    money_ccy = info.get("financialCurrency") or currency
+def _card(container, row):
+    with container.container(border=True):
+        st.metric(row["label"], row["value"])
+        extra = ""
+        if row["missing"]:
+            extra = f" *Not available: {row['reason']}.*" if row.get("reason") else " *Not reported for this symbol.*"
+        st.caption(row["meaning"] + extra)
+        if row.get("source"):
+            st.caption(f"🧮 {row['source']}")
+
+
+def _data_sources_line(company):
+    groups = {"key_stats": "Key stats", "company_profile": "Profile", "fundamentals": "Fundamentals",
+              "analyst_views": "Analysts", "fund_stats": "Fund stats", "crypto_stats": "Crypto stats"}
+    parts = [f"{groups[g]}: {src}" for g, src in company.data_sources().items()]
+    if parts:
+        st.caption("**Data sources** · " + " · ".join(parts))
+    tried = [f"{layer['layer']}: {layer['status']}" for layer in company.layers]
+    st.caption("Layers tried, in order · " + " · ".join(tried))
+
+
+def _fundamentals(info, currency, analyst, company):
+    qt = company.quote_type
+    if not company.is_company:
+        st.info(f"Fundamentals don't apply to {NON_COMPANY_TYPES.get(qt, 'this type of security')}: it isn't a "
+                "company, so it has no earnings, margins, balance sheet or analyst ratings.", icon="ℹ️")
+        rows = fundamentals.type_rows(company, currency)
+        if rows:
+            st.markdown("#### What applies instead" if qt != company_data.ETF else "#### Fund facts")
+            cols = st.columns(4)
+            for i, row in enumerate(rows):
+                _card(cols[i % 4], row)
+            if qt == company_data.ETF:
+                st.caption(f"52-week range: {fmt_price(info.get('fiftyTwoWeekLow'), currency)} – "
+                           f"{fmt_price(info.get('fiftyTwoWeekHigh'), currency)}.")
+        _data_sources_line(company)
+        return
+
+    money_ccy = company.financial_currency            # statement currency; never assume the quote currency
     if money_ccy and currency and money_ccy != currency:
         st.caption(f"Note: this company reports its financial statements in {money_ccy}, while the share price is "
                    f"in {currency}. Debt and cash below are in {money_ccy}.")
-    for section, rows in fundamentals.display_rows(info, money_ccy).items():
+    elif not money_ccy:
+        st.caption("The currency of this company's financial statements isn't reported, so debt and cash are shown "
+                   "without a currency, and price ratios that would need it are left out.")
+    for section, rows in fundamentals.display_rows(info, money_ccy, company).items():
         st.markdown(f"#### {section}")
         cols = st.columns(4)
         for i, row in enumerate(rows):
-            with cols[i % 4].container(border=True):
-                st.metric(row["label"], row["value"])
-                st.caption(row["meaning"] + (" *Not reported for this symbol.*" if row["missing"] else ""))
-    st.caption("Source: Yahoo Finance (trailing 12 months / most recent quarter, as reported by Yahoo). "
-               "Margins and growth come from Yahoo's latest figures and can lag the latest earnings report.")
+            _card(cols[i % 4], row)
+    st.caption("Yahoo's figures are trailing 12 months / most recent quarter and can lag the latest earnings "
+               "report. Values marked 🧮 were computed by StockLens from the named source (e.g. last 4 quarters "
+               "of statements) and can differ slightly from Yahoo's own numbers.")
+    _data_sources_line(company)
 
     st.markdown("#### What analysts say")
     if not fundamentals.has_analyst_data(analyst):
@@ -259,7 +343,7 @@ STATUS_UI = {
 }
 
 
-def _ai_research(ticker, level, payload, flags, api_key):
+def _ai_research(ticker, level, payload, flags, api_key, company):
     st.info(DISCLAIMER, icon="ℹ️")  # neutral style: yellow is reserved for risk flags
 
     st.markdown(f"#### AI research summary · {level}")
@@ -286,6 +370,7 @@ def _ai_research(ticker, level, payload, flags, api_key):
                        "Check it against the numbers on the other tabs.")
     with st.expander("Data sent to the AI (for fact-checking)"):
         st.json(payload)
+    _data_sources_line(company)
 
     st.markdown("#### Risk flags")
     st.caption(
@@ -362,11 +447,25 @@ def render(ticker: str, level: str, df: pd.DataFrame) -> None:
     if recent is None or recent.empty:
         _not_found(ticker, df)
 
-    news = load_news(ticker)                  # optional extras: these never raise
-    next_earnings = load_next_earnings(ticker)
-    rec_counts = fundamentals.recommendation_counts(load_recommendations(ticker))
-
     listing = universe.lookup(df, ticker) or {}
+    bench_symbol, bench_name = market.benchmark_for(ticker)
+    # Layers 2-4 (direct quoteSummary, statements, SEC) fill whatever .info didn't; every field knows its source.
+    with st.spinner(f"Loading {ticker} fundamentals..."):
+        company = company_data.load_company_data(
+            ticker, info, universe_groups=listing.get("groups") or "", universe_sector=listing.get("sector"),
+            base_groups=(universe.lookup(df, base_symbol(ticker)) or {}).get("groups"),
+            benchmark_symbol=bench_symbol)
+    info = company.info
+    is_company = company.is_company
+
+    news = load_news(ticker)                  # optional extras: these never raise
+    next_earnings = load_next_earnings(ticker) if is_company else None
+    if next_earnings is None and is_company:
+        upcoming = sorted(d for d in company.earnings_dates if d >= dt.date.today())
+        next_earnings = upcoming[0] if upcoming else None
+    rec_counts = (fundamentals.recommendation_counts(load_recommendations(ticker)) or company.rec_counts
+                  if is_company else None)
+
     currency = info.get("currency") or ""
     name = info.get("longName") or info.get("shortName") or listing.get("name") or ticker
     exchange = info.get("fullExchangeName") or info.get("exchange") or ""
@@ -396,20 +495,19 @@ def render(ticker: str, level: str, df: pd.DataFrame) -> None:
     # The same list is shown on the News tab and sent to the AI.
     headlines, news_is_general = select_headlines(news, ticker, info.get("longName") or info.get("shortName"))
 
-    bench_symbol, bench_name = market.benchmark_for(ticker)
     bench_close = _benchmark_close(bench_symbol)
     perf_rows = market.performance_vs_benchmark(metrics_hist["Close"] if not metrics_hist.empty else None,
                                                 bench_close)
     bench_valuation = market.load_benchmark_valuation(bench_symbol)
     analyst = fundamentals.analyst_views(info, rec_counts, currency)
-    flags = risk.all_flags(next_earnings=next_earnings, metrics=metrics, beta=info.get("beta"))
+    flags = risk.all_flags(next_earnings=next_earnings, metrics=metrics, beta=info.get("beta"), company=is_company)
 
     payload = ai.build_payload(
         ticker=ticker, name=name, currency=currency, exchange=exchange, price=price, prev_close=prev_close,
         change_pct=change_pct, info=info, metrics=metrics, news=headlines, news_is_general=news_is_general,
         next_earnings=next_earnings, as_of=dt.date.today().isoformat(), quote_time=quote_time, risk_flags=flags,
         performance=perf_rows, benchmark=(bench_symbol, bench_name), benchmark_valuation=bench_valuation,
-        recommendation_counts=rec_counts,
+        recommendation_counts=rec_counts, company=company,
     )
     api_key = ai.get_api_key()
 
@@ -423,14 +521,14 @@ def render(ticker: str, level: str, df: pd.DataFrame) -> None:
 
     tabs = st.tabs(TABS)
     with tabs[0]:
-        _overview(ticker, info, currency, volume, next_earnings, metrics)
+        _overview(ticker, info, currency, volume, next_earnings, metrics, company)
     with tabs[1]:
-        _fundamentals(info, currency, analyst)
+        _fundamentals(info, currency, analyst, company)
     with tabs[2]:
         _performance(ticker, bench_symbol, bench_name, perf_rows, metrics)
     with tabs[3]:
         _news(ticker, name, news, headlines, news_is_general)
     with tabs[4]:
-        _ai_research(ticker, level, payload, flags, api_key)
+        _ai_research(ticker, level, payload, flags, api_key, company)
     with tabs[5]:
         _chat(ticker, level, payload, api_key)

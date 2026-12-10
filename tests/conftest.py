@@ -45,6 +45,7 @@ FAKE_INFO = {
         "debtToEquity": 150.0, "currentRatio": 0.9,
         "targetMeanPrice": 230.0, "targetHighPrice": 280.0, "targetLowPrice": 180.0, "targetMedianPrice": 232.0,
         "numberOfAnalystOpinions": 40, "recommendationKey": "buy", "recommendationMean": 2.0,
+        "financialCurrency": "USD",
     },
     "SHOP.TO": {  # deliberately risky: high beta, far below 52w high, earnings soon
         "currency": "CAD", "longName": "Shopify Inc.", "fullExchangeName": "Toronto",
@@ -222,9 +223,28 @@ def fake_yf(monkeypatch):
     # Offline by default: Yahoo's chart endpoint "doesn't know" any symbol the fake yfinance doesn't know, and no sleeping.
     monkeypatch.setattr(data, "_chart_json", lambda ticker, params: NOT_FOUND_CHART)
     monkeypatch.setattr(data, "_sleep", lambda seconds: None)
+    # The extra company-data layers are offline too: each raw network call fails like a blocked request.
+    # Tests that exercise a layer patch the matching function with a fake response.
+    import company_data  # noqa: PLC0415
+
+    def offline(*args, **kwargs):
+        raise ConnectionError("offline (test)")
+
+    for name in ("_yahoo_quote_summary_json", "_yahoo_timeseries_json", "_sec_json"):
+        monkeypatch.setattr(company_data, name, offline)
+    company_data.reset_cooldowns()
+    data._info_failed_at.clear()
+    # The modules the tests import (and patch) are the current code: stamp them so app.py's reload guard never
+    # purges them. Otherwise a file saved within ~1s before the test run (/proc's boot time is whole seconds)
+    # could look "newer" than the process, get re-imported, and silently lose the patches above.
+    import reload_guard  # noqa: PLC0415
+
+    reload_guard.stamp_local_modules(str(ROOT))
     st.cache_data.clear()
     yield
     st.cache_data.clear()
+    company_data.reset_cooldowns()
+    data._info_failed_at.clear()
 
 
 # ---------------------------------------------------------------------------

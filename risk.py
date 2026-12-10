@@ -65,11 +65,15 @@ def drawdown_flag(pct_below_high) -> Flag:
                 f"Price is {pct_below_high:.1f}% below its 52-week high (threshold {DRAWDOWN_WARN_PCT:.0f}%).")
 
 
-def all_flags(*, next_earnings, metrics: dict, beta) -> list[Flag]:
-    """Risk flags only. News is shown separately as information, not as a risk."""
-    return [
-        earnings_flag(next_earnings),
-        volatility_flag(metrics.get("annualized_volatility_pct")),
-        beta_flag(beta),
-        drawdown_flag(metrics.get("pct_below_52w_high")),
-    ]
+def all_flags(*, next_earnings, metrics: dict, beta, company: bool = True) -> list[Flag]:
+    """Risk flags only. News is shown separately as information, not as a risk.
+
+    company=False (ETFs, crypto, indices): earnings dates and beta don't apply, so those flags are left out
+    instead of showing "no data".
+    """
+    flags = [volatility_flag(metrics.get("annualized_volatility_pct")),
+             drawdown_flag(metrics.get("pct_below_52w_high"))]
+    if company:
+        flags.insert(0, earnings_flag(next_earnings))
+        flags.insert(2, beta_flag(beta))
+    return flags

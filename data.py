@@ -194,7 +194,7 @@ def info_from_chart(ticker: str) -> dict:
         return {}
     keep = ("currency", "longName", "shortName", "fullExchangeName", "exchangeName", "regularMarketPrice",
             "regularMarketTime", "exchangeTimezoneName", "fiftyTwoWeekHigh", "fiftyTwoWeekLow",
-            "regularMarketVolume")
+            "regularMarketVolume", "instrumentType")
     info = {k: meta[k] for k in keep if meta.get(k) is not None}
     # Previous close = last daily close BEFORE the quote's trading day (meta's chartPreviousClose is the close
     # before the whole 5-day range, which would give a wrong "today" change).
@@ -211,9 +211,21 @@ def info_from_chart(ticker: str) -> dict:
     return info
 
 
+INFO_COOLDOWN_SECONDS = 120     # after .info failed, use the chart quote for this long instead of retrying
+_info_failed_at: dict[str, float] = {}
+
+
+class _PartialInfo(Exception):
+    """Carries a partial .info result out of the cached function so it is NOT cached."""
+
+    def __init__(self, info: dict):
+        super().__init__("partial info")
+        self.info = info
+
+
 @st.cache_data(ttl=300, show_spinner=False)
-def load_info(ticker: str) -> dict:
-    """Quote/fundamentals dict. Never raises; if yfinance's info is empty/blocked, falls back to the chart meta."""
+def _full_info(ticker: str) -> dict:
+    """yfinance .info, cached only when it really has a quote (blocked/empty results raise and aren't cached)."""
     info: dict = {}
     for attempt in range(FETCH_ROUNDS):
         if attempt:
@@ -224,7 +236,30 @@ def load_info(ticker: str) -> dict:
             info = {}
         if info.get("regularMarketPrice") or info.get("currentPrice"):
             return info
-    return {**info_from_chart(ticker), **{k: v for k, v in info.items() if v is not None}}
+    raise _PartialInfo(info)
+
+
+def load_info(ticker: str) -> dict:
+    """Quote/fundamentals dict (layer 1 of company_data). Never raises.
+
+    If yfinance's .info is empty/blocked, the quote comes from the chart meta instead (not cached, so the next run
+    tries .info again after a short cooldown). `stocklensChartFields` lists the keys that came from the chart.
+    """
+    failed = _info_failed_at.get(ticker)
+    info: dict = {}
+    if failed is None or time.monotonic() - failed >= INFO_COOLDOWN_SECONDS:
+        try:
+            return _full_info(ticker)
+        except _PartialInfo as e:
+            info = e.info
+        except Exception:  # noqa: BLE001
+            info = {}
+        _info_failed_at[ticker] = time.monotonic()
+    chart = info_from_chart(ticker)
+    merged = {**chart, **{k: v for k, v in info.items() if v is not None}}
+    if chart:
+        merged["stocklensChartFields"] = [k for k in chart if info.get(k) is None]
+    return merged
 
 
 @st.cache_data(ttl=300, show_spinner=False)

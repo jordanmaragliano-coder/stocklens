@@ -4,8 +4,11 @@ Unit notes (yfinance):
 - grossMargins, operatingMargins, profitMargins, returnOnEquity, revenueGrowth, earningsGrowth are FRACTIONS
   (0.25 = 25%); we convert them to percentages.
 - debtToEquity is reported as a PERCENTAGE (150.0 = debt is 1.5x equity); we convert it to a ratio (1.5x).
-- totalDebt, totalCash and the analyst price targets are money in the quote currency (`currency`); for a few
-  foreign listings Yahoo reports statement values in `financialCurrency`, which we pass along.
+- totalDebt and totalCash are in the statement currency (`financialCurrency`), which can differ from the quote
+  currency (SHOP.TO trades in CAD but reports in USD). If `financialCurrency` is unknown we say so and never
+  assume the quote currency. Analyst price targets are in the quote currency.
+- Values may come from several layers (see company_data.py); each card can carry a source note and, when
+  missing, the reason.
 """
 
 from __future__ import annotations
@@ -101,33 +104,144 @@ def format_value(value, kind: str, currency: str = "") -> str:
     return fmt_num(value)
 
 
-def display_rows(info: dict, currency: str = "") -> dict[str, list[dict]]:
-    """{section: [{label, value (formatted), meaning, missing}]} for the Fundamentals tab.
+CURRENCY_NOT_REPORTED = "Currency not reported."
 
-    Money values are shown short ('188M') with the currency in the label ('Total debt (USD)') so they fit a card.
+
+def display_rows(info: dict, currency: str | None = "", company=None) -> dict[str, list[dict]]:
+    """{section: [{label, value (formatted), meaning, missing, source, reason}]} for the Fundamentals tab.
+
+    `currency` is the STATEMENT currency (financialCurrency) or empty if unknown: then money cards say the
+    currency isn't reported instead of borrowing the quote currency. Money values are shown short ('188M') with
+    the currency in the label ('Total debt (USD)') so they fit a card. `company` (company_data.CompanyData) adds
+    the per-field source note and the reason a value is missing.
     """
     values = extract(info)
-    return {
-        section: [
-            {"label": f"{m.label} ({currency})" if m.kind == MONEY and currency else m.label,
-             "value": fmt_compact(values[section][m.key]) if m.kind == MONEY
-             else format_value(values[section][m.key], m.kind, currency),
-             "meaning": m.meaning, "missing": values[section][m.key] is None}
-            for m in metrics
-        ]
-        for section, metrics in SECTIONS.items()
-    }
+    out = {}
+    for section, metrics in SECTIONS.items():
+        rows = []
+        for m in metrics:
+            value = values[section][m.key]
+            meaning = m.meaning
+            if m.kind == MONEY and not currency:
+                meaning += " " + CURRENCY_NOT_REPORTED
+            rows.append({
+                "label": f"{m.label} ({currency})" if m.kind == MONEY and currency else m.label,
+                "value": fmt_compact(value) if m.kind == MONEY else format_value(value, m.kind, currency or ""),
+                "meaning": meaning, "missing": value is None,
+                "source": company.source_note(m.info_key) if company is not None and value is not None else None,
+                "reason": (company.reasons.get(m.info_key) if company is not None else None) if value is None
+                else None,
+            })
+        out[section] = rows
+    return out
 
 
-def payload_section(info: dict, currency: str | None) -> dict:
-    """Fundamentals for the AI: lower-case section keys, explicit units, null for missing."""
+def money_str(value, currency: str | None) -> str | None:
+    """188000000, 'USD' -> '188M USD'; 94478999552 -> '94.5B USD'. Unknown currency -> '... (currency not reported)'."""
+    if value is None or missing(value):
+        return None
+    return f"{fmt_compact(value)} {currency}" if currency else f"{fmt_compact(value)} (currency not reported)"
+
+
+def payload_section(info: dict, company=None) -> dict:
+    """Fundamentals for the AI: lower-case section keys, explicit units, null for missing.
+
+    Money values are strings with their currency ('94.5B USD'). The currency is the statement currency
+    (financialCurrency) only: never the quote currency as a guess.
+    """
+    ccy = (info or {}).get("financialCurrency") or None
     out = {
-        "currency_of_money_values": (info or {}).get("financialCurrency") or currency or None,
-        "units_note": "_pct values are percentages; _ratio values are multiples (x); total_debt/total_cash are money.",
+        "currency_of_money_values": ccy or "not reported",
+        "units_note": "_pct values are percentages; _ratio values are multiples (x); total_debt/total_cash are "
+                      "money strings that already include their currency.",
         "growth_note": GROWTH_NOTE,
     }
-    for section, values in extract(info).items():
-        out[section.lower().replace(" ", "_")] = values
+    for section, metrics in SECTIONS.items():
+        vals = extract(info)[section]
+        out[section.lower().replace(" ", "_")] = {
+            m.key: money_str(vals[m.key], ccy) if m.kind == MONEY else vals[m.key] for m in metrics
+        }
+    if company is not None:
+        out["computed_values"] = {
+            m.key: company.source_note(m.info_key).removeprefix("Source: ")
+            for metrics in SECTIONS.values() for m in metrics
+            if company.source_note(m.info_key) and not missing((info or {}).get(m.info_key))
+        }
+        out["missing_reasons"] = {
+            m.key: company.reasons[m.info_key]
+            for metrics in SECTIONS.values() for m in metrics
+            if missing((info or {}).get(m.info_key)) and company.reasons.get(m.info_key)
+        }
+    return out
+
+
+# ---------------------------------------------------------------------------
+# ETFs and cryptocurrencies: company fundamentals don't apply; show what does
+# ---------------------------------------------------------------------------
+TEXT, COUNT, PCT_FRACTION = "text", "count", "pct_fraction"
+TYPE_METRICS = {
+    "ETF": [
+        ("expense_ratio_pct", "Expense ratio", "netExpenseRatio", PCT,
+         "Yearly fund fee as a % of the money invested."),
+        ("yield_pct", "Yield", "yield", PCT_FRACTION, "Distributions paid over the past year as a % of the price."),
+        ("total_assets", "Total assets", "totalAssets", MONEY, "Money invested in the fund."),
+        ("holdings_trailing_pe_ratio", "P/E of holdings", "trailingPE", RATIO,
+         "The fund's weighted price ÷ earnings of the stocks it holds (as reported by Yahoo)."),
+        ("category", "Category", "category", TEXT, "The kind of fund."),
+        ("fund_family", "Fund family", "fundFamily", TEXT, "The company that runs the fund."),
+    ],
+    "CRYPTOCURRENCY": [
+        ("market_cap", "Market cap", "marketCap", MONEY, "Price × coins in circulation."),
+        ("circulating_supply_coins", "Circulating supply", "circulatingSupply", COUNT, "Coins in circulation."),
+        ("max_supply_coins", "Max supply", "maxSupply", COUNT, "The most coins that can ever exist."),
+        ("volume_24h", "24h volume", "volume24Hr", MONEY, "Value traded in the past 24 hours."),
+    ],
+}
+
+
+def _type_value(info: dict, key: str, kind: str):
+    raw = (info or {}).get(key)
+    if kind == TEXT:
+        return raw or None
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if missing(v):
+        return None
+    return round(v * 100, 2) if kind == PCT_FRACTION else round(v, 2) if kind in (PCT, RATIO) else v
+
+
+def type_rows(company, currency: str | None) -> list[dict]:
+    """Cards for an ETF / cryptocurrency (money in the quote currency)."""
+    rows = []
+    for key, label, info_key, kind, meaning in TYPE_METRICS.get(company.quote_type, []):
+        v = _type_value(company.info, info_key, kind)
+        if v is None:
+            shown = NA
+        elif kind == MONEY:
+            shown = fmt_compact(v)
+        elif kind == COUNT:
+            shown = fmt_compact(v)
+        elif kind in (PCT, PCT_FRACTION):
+            shown = fmt_pct(v)
+        elif kind == RATIO:
+            shown = fmt_ratio(v)
+        else:
+            shown = str(v)
+        rows.append({"label": f"{label} ({currency})" if kind == MONEY and currency else label, "value": shown,
+                     "meaning": meaning, "missing": v is None,
+                     "source": company.source_note(info_key) if v is not None else None,
+                     "reason": company.reasons.get(info_key) if v is None else None})
+    return rows
+
+
+def type_payload(company, currency: str | None) -> dict:
+    """ETF / crypto stats for the AI, with units in the key names and money as strings."""
+    out = {}
+    for key, _label, info_key, kind, _meaning in TYPE_METRICS.get(company.quote_type, []):
+        v = _type_value(company.info, info_key, kind)
+        out[key] = money_str(v, currency) if kind == MONEY else v
     return out
 
 

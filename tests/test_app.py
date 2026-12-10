@@ -425,10 +425,12 @@ def test_fundamentals_tab_values_meanings_and_analysts(no_key):
 def test_fundamentals_tab_missing_values_show_na(no_key):
     at = run_app("SHOP.TO")                                               # fake has no fundamentals
     metrics = {m.label: m.value for m in at.metric}
-    for label in ["P/E (forward)", "Gross margin", "Revenue growth (YoY)", "Debt / Equity",
-                  "Total cash (CAD)"]:
+    for label in ["P/E (forward)", "Gross margin", "Revenue growth (YoY)", "Debt / Equity", "Total cash"]:
         assert metrics[label] == "N/A"
-    assert "Not reported for this symbol" in " ".join(c.value for c in at.caption)
+    assert "Total cash (CAD)" not in metrics            # statement currency unknown: never assume the quote's CAD
+    captions = " ".join(c.value for c in at.caption)
+    assert "Not available: not reported by any source" in captions
+    assert "currency of this company's financial statements isn't reported" in captions
     assert any("No analyst coverage data" in i for i in values(at.info))
 
 
