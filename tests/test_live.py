@@ -18,7 +18,14 @@ def fake_yf():  # override the offline fixture: use the real yfinance here
 @pytest.mark.parametrize("ticker,currency", [("AAPL", "USD"), ("SHOP.TO", "CAD")])
 def test_live_ticker(no_key, ticker, currency):
     at = AppTest.from_file(APP_PATH, default_timeout=90)
+    at.session_state["ticker"] = ticker
     at.run()
-    at.sidebar.text_input[0].set_value(ticker).run()
     assert not at.exception
     assert currency in {m.label: m.value for m in at.metric}["Latest price"]
+
+
+def test_live_home(no_key):
+    at = AppTest.from_file(APP_PATH, default_timeout=180)
+    at.run()
+    assert not at.exception
+    assert "Discover" in [t.value for t in at.title]

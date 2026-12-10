@@ -200,3 +200,144 @@ def test_max_tokens_marks_cut_off(fake_claude):
 def test_get_api_key_from_env(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "  sk-from-env  ")
     assert ai.get_api_key() == "sk-from-env"
+
+
+# --- richer payload (fundamentals, performance vs index, analysts, profile) ---------------
+from conftest import FAKE_INFO  # noqa: E402
+
+
+def _rich_payload(info=None, currency="USD", perf=None, bench_val=None, recs=None):
+    return ai.build_payload(
+        ticker="AAPL", name="Apple Inc.", currency=currency, exchange="NasdaqGS", price=200.0, prev_close=196.0,
+        change_pct=2.04, info=FAKE_INFO["AAPL"] if info is None else info, metrics={"return_1y_pct": 12.3},
+        news=[], next_earnings=None, as_of="2026-12-09",
+        performance=perf if perf is not None else [
+            {"period": "1W", "stock_return_pct": 2.0, "benchmark_return_pct": 1.0, "difference_pct_points": 1.0},
+            {"period": "1Y", "stock_return_pct": None, "benchmark_return_pct": 10.0, "difference_pct_points": None},
+        ],
+        benchmark=("^GSPC", "S&P 500"), benchmark_valuation=bench_val if bench_val is not None else {"proxy_etf": "SPY", "trailing_pe": 27.5},
+        recommendation_counts=recs,
+    )
+
+
+def test_payload_new_fields_present_and_grounded():
+    p = _rich_payload(recs={"buy": 20, "hold": 8})
+    assert p["company_profile"]["sector"] == "Technology"
+    assert p["company_profile"]["description"].startswith("Apple Inc. designs")
+    assert p["company_profile"]["description_truncated"] is False
+    perf = p["performance_vs_benchmark"]
+    assert perf["benchmark"] == "S&P 500" and perf["benchmark_symbol"] == "^GSPC"
+    assert perf["periods"][0] == {"period": "1W", "stock_return_pct": 2.0, "benchmark_return_pct": 1.0,
+                                  "difference_pct_points": 1.0}
+    assert perf["periods"][1]["stock_return_pct"] is None
+    f = p["fundamentals"]
+    assert f["valuation"]["forward_pe_ratio"] == 27.0 and f["profitability"]["net_margin_pct"] == 24.0
+    assert f["growth"]["revenue_growth_last_quarter_yoy_pct"] == 8.0 and f["balance_sheet"]["debt_to_equity_ratio"] == 1.5
+    assert p["benchmark_valuation"]["benchmark_trailing_pe_ratio"] == 27.5
+    assert p["benchmark_valuation"]["proxy_etf"] == "SPY"
+    a = p["analyst_views"]
+    t, b = a["price_targets_and_consensus"], a["rating_breakdown_latest_month"]
+    assert t["target_mean_price"] == 230.0 and t["number_of_analysts_with_price_targets"] == 40
+    assert b["counts"] == {"buy": 20, "hold": 8} and b["total_ratings"] == 28
+    assert t["source"] != b["source"] and "never add them up" in a["note"]
+    # existing fields kept
+    assert p["key_stats"]["trailing_pe_ratio"] == 30.5 and p["price"]["currency"] == "USD"
+    json.dumps(p)
+
+
+def test_payload_missing_everything_is_null_not_invented():
+    p = _rich_payload(info={}, perf=[], bench_val={}, recs=None)
+    assert p["company_profile"]["description"] is None and p["company_profile"]["sector"] is None
+    assert p["performance_vs_benchmark"]["periods"] == []
+    for section in ("valuation", "profitability", "growth", "balance_sheet"):
+        assert all(v is None for v in p["fundamentals"][section].values())
+    assert p["benchmark_valuation"]["benchmark_trailing_pe_ratio"] is None
+    t = p["analyst_views"]["price_targets_and_consensus"]
+    assert all(v is None for k, v in t.items() if k not in ("currency_of_price_targets", "source"))
+    assert p["analyst_views"]["rating_breakdown_latest_month"]["counts"] is None
+    json.dumps(p)
+
+
+def test_payload_without_new_kwargs_still_works():
+    p = _payload()                      # old call signature (no performance/benchmark args)
+    assert p["performance_vs_benchmark"]["periods"] == [] and p["benchmark_valuation"]["benchmark"] is None
+
+
+def test_payload_currency_of_fundamentals_can_differ():
+    p = _rich_payload(info={**FAKE_INFO["AAPL"], "financialCurrency": "USD"}, currency="CAD")
+    assert p["currency"] == "CAD" and p["fundamentals"]["currency_of_money_values"] == "USD"
+    assert p["analyst_views"]["price_targets_and_consensus"]["currency_of_price_targets"] == "CAD"
+
+
+def test_short_description_cuts_at_sentence():
+    text = "First sentence here. " * 100
+    out, truncated = ai.short_description(text, limit=100)
+    assert truncated and out.endswith(".") and len(out) <= 100
+    assert ai.short_description(None) == (None, False)
+    assert ai.short_description("  ") == (None, False)
+    assert ai.short_description("Short.") == ("Short.", False)
+
+
+@pytest.mark.parametrize("level", ai.LEVELS)
+def test_summary_prompt_has_all_sections_in_order(level):
+    s = ai.system_prompt(level)
+    positions = [s.index(f"**{name}**") for name in ai.SUMMARY_SECTIONS]
+    assert positions == sorted(positions)
+    assert ai.SUMMARY_SECTIONS == ["What the company does", "Recent performance vs market", "Valuation",
+                                   "Financial health", "What the news says", "Bull points", "Bear points",
+                                   "What to watch next"]
+    assert "exactly 3 bullet points" in s
+    assert "Every claim must cite at least one specific number" in s
+    assert "ONLY relative to the" in s and "benchmark_valuation" in s       # valuation only vs data provided
+    assert "past valuation multiples are not in the data" in s
+    assert "not advice" in s
+
+
+@pytest.mark.parametrize("prompt", [ai.system_prompt(l) for l in ai.LEVELS] + [ai.CHAT_SYSTEM_PROMPT])
+def test_prompts_have_analyst_rules_and_allowed_benchmarks(prompt):
+    assert ai.ANALYST_RULES in prompt
+    assert "third-party analyst opinions" in prompt and "never turn them into your own view" in prompt
+    assert "Never add the two counts together" in prompt                  # targets vs rating breakdown
+    assert "performance_vs_benchmark" in prompt and "Comparisons are allowed ONLY against values in" in prompt
+    assert "fundamentals.currency_of_money_values" in prompt
+
+
+def test_summary_uses_bigger_token_budget_than_chat(fake_claude):
+    ai.generate_summary.clear()
+    ai.generate_summary("sys", "msg", "sk-test-fake")
+    ai.chat_reply("Beginner", _payload(), [{"role": "user", "content": "hi"}], "sk-test-fake")
+    summary_call, chat_call = fake_claude.calls
+    assert summary_call["max_tokens"] == ai.SUMMARY_MAX_TOKENS
+    assert chat_call["max_tokens"] == ai.CHAT_MAX_TOKENS
+    assert ai.CHAT_MAX_TOKENS < ai.SUMMARY_MAX_TOKENS <= 8000            # bumped only modestly
+    assert summary_call["model"] == chat_call["model"] == "claude-haiku-5-5"
+
+
+def test_chat_prompt_contains_new_data():
+    s = ai.chat_system_prompt("Advanced", _rich_payload())
+    assert '"performance_vs_benchmark"' in s and '"fundamentals"' in s and '"analyst_views"' in s
+    assert '"forward_pe_ratio": 27.0' in s
+
+
+
+@pytest.mark.parametrize("prompt", [ai.system_prompt(l) for l in ai.LEVELS] + [ai.CHAT_SYSTEM_PROMPT])
+def test_prompts_say_growth_is_past_not_expected(prompt):
+    assert "Revenue and earnings growth in <data> are PAST changes" in prompt
+    assert "Never call them expected, projected, anticipated or forecast growth" in prompt
+    assert "never attach a growth percentage to that expectation" in prompt
+
+
+def test_payload_growth_keys_and_note_say_past_yoy():
+    p = _rich_payload()
+    growth = p["fundamentals"]["growth"]
+    assert growth == {"revenue_growth_last_quarter_yoy_pct": 8.0, "earnings_growth_last_quarter_yoy_pct": 12.0}
+    assert "not expected, projected or forecast" in p["fundamentals"]["growth_note"]
+    assert "expected_growth" not in json.dumps(p) and "earnings_growth_pct" not in json.dumps(p)
+
+
+def test_payload_ratios_are_two_decimals():
+    info = {**FAKE_INFO["AAPL"], "trailingPE": 38.712345, "beta": 1.07891, "debtToEquity": 84.2913}
+    p = _rich_payload(info=info)
+    assert p["key_stats"]["trailing_pe_ratio"] == 38.71 and p["key_stats"]["beta"] == 1.08
+    assert p["fundamentals"]["balance_sheet"]["debt_to_equity_ratio"] == 0.84
+    assert "0.8429" not in json.dumps(p)

@@ -36,6 +36,15 @@ FAKE_INFO = {
         "marketCap": 3_000_000_000_000, "trailingPE": 30.5, "fiftyTwoWeekHigh": 210.0, "fiftyTwoWeekLow": 150.0,
         "dividendYield": 0.45, "beta": 1.1, "volume": 50_000_000,
         "regularMarketTime": QUOTE_TS, "exchangeTimezoneName": "America/New_York", "exchangeDataDelayedBy": 15,
+        # fundamentals in yfinance's units: margins/growth are fractions, debtToEquity is a percentage
+        "quoteType": "EQUITY", "sector": "Technology", "industry": "Consumer Electronics", "country": "United States",
+        "longBusinessSummary": "Apple Inc. designs, manufactures, and markets smartphones and computers.",
+        "forwardPE": 27.0, "priceToSalesTrailing12Months": 7.5, "priceToBook": 45.0,
+        "grossMargins": 0.462, "operatingMargins": 0.31, "profitMargins": 0.24, "returnOnEquity": 1.5,
+        "revenueGrowth": 0.08, "earningsGrowth": 0.12, "totalDebt": 100_000_000_000, "totalCash": 60_000_000_000,
+        "debtToEquity": 150.0, "currentRatio": 0.9,
+        "targetMeanPrice": 230.0, "targetHighPrice": 280.0, "targetLowPrice": 180.0, "targetMedianPrice": 232.0,
+        "numberOfAnalystOpinions": 40, "recommendationKey": "buy", "recommendationMean": 2.0,
     },
     "SHOP.TO": {  # deliberately risky: high beta, far below 52w high, earnings soon
         "currency": "CAD", "longName": "Shopify Inc.", "fullExchangeName": "Toronto",
@@ -45,6 +54,27 @@ FAKE_INFO = {
         "regularMarketTime": QUOTE_TS, "exchangeTimezoneName": "America/Toronto", "exchangeDataDelayedBy": 15,
     },
 }
+FAKE_INFO["SPY"] = {"currency": "USD", "longName": "SPDR S&P 500 ETF Trust", "regularMarketPrice": 600.0,
+                   "quoteType": "ETF", "trailingPE": 27.5}
+
+# Price series for symbols that only need history (indices, crypto, a few index members for movers):
+# symbol -> (last close, trend). trend > 0 means the price rose into the last close.
+FAKE_PRICES = {
+    "AAPL": (200.0, 0.0), "SHOP.TO": (100.0, 0.0), "SPY": (600.0, 0.0),
+    "^GSPC": (6000.0, 0.05), "^IXIC": (20000.0, 0.08), "^DJI": (44000.0, 0.02), "^GSPTSE": (25000.0, -0.04),
+    "BTC-USD": (90000.0, 0.2),
+    "MSFT": (450.0, 0.3), "NVDA": (150.0, 0.6), "AMZN": (220.0, -0.3), "TSLA": (350.0, -0.7), "JPM": (240.0, 0.1),
+    "RY.TO": (170.0, 0.15), "TD.TO": (80.0, -0.2), "ENB.TO": (60.0, 0.05),
+}
+FAKE_RECOMMENDATIONS = {
+    "AAPL": pd.DataFrame({"period": ["0m", "-1m"], "strongBuy": [10, 9], "buy": [20, 21], "hold": [8, 8],
+                          "sell": [1, 1], "strongSell": [1, 1]}),
+}
+FAKE_SEARCH: dict[str, list[dict]] = {}   # query -> Yahoo search quotes (tests add entries)
+# Symbols whose latest daily bar comes back like Yahoo's right after the US close: Open/High/Low/Volume present,
+# Close = NaN. The official close is only in the history metadata (regularMarketPrice). Tests add entries.
+FAKE_UNFINALIZED: set[str] = set()
+
 FAKE_EARNINGS = {"AAPL": TODAY + dt.timedelta(days=50), "SHOP.TO": TODAY + dt.timedelta(days=5)}
 def _nested(title, hours_ago, tickers, url):
     return {"id": url, "content": {
@@ -86,19 +116,34 @@ PERIOD_OFFSETS = {"5d": pd.DateOffset(days=7), "1mo": pd.DateOffset(months=1), "
 def fake_history(ticker: str, period: str | None = None, start: str | None = None) -> pd.DataFrame:
     """Like yfinance: period="1y" starts the day AFTER exactly one year ago (so a strict 1y return is impossible);
     start="YYYY-MM-DD" starts on that date."""
-    if ticker not in FAKE_INFO:
+    if ticker not in FAKE_PRICES:
         return pd.DataFrame()
     end = pd.Timestamp(TODAY)
     first = pd.Timestamp(start) if start else end - PERIOD_OFFSETS[period] + pd.Timedelta(days=1)
     idx = pd.bdate_range(first, end, tz="America/New_York")
     t = np.arange(len(idx))
-    base = FAKE_INFO[ticker]["regularMarketPrice"]
+    base, trend = FAKE_PRICES[ticker]
     wiggle = 0.03 if ticker == "AAPL" else 0.08
-    close = base * (1 + wiggle * np.sin((t - len(t) + 1) / 3.0))  # ends exactly at `base`
-    return pd.DataFrame(
+    days_back = (idx[-1] - idx).days.to_numpy() if len(idx) else np.array([])
+    # ends exactly at `base`; with a trend, the price was (1 - trend * days/365) lower/higher in the past
+    close = base * (1 + wiggle * np.sin((t - len(t) + 1) / 3.0)) * (1 - trend * days_back / 365)
+    df = pd.DataFrame(
         {"Open": close, "High": close * 1.01, "Low": close * 0.99, "Close": close, "Volume": 1_000_000},
         index=idx,
     )
+    if ticker in FAKE_UNFINALIZED and len(df):
+        df.iloc[-1, df.columns.get_loc("Close")] = np.nan
+    return df
+
+
+def fake_history_metadata(ticker: str) -> dict:
+    """Like yfinance's get_history_metadata(): the quote at today's 4:00 PM close in the exchange time zone."""
+    if ticker not in FAKE_PRICES:
+        return {}
+    tz = "UTC" if ticker.endswith("-USD") else "America/New_York"
+    close_time = pd.Timestamp(TODAY).tz_localize(tz) + pd.Timedelta(hours=16)
+    return {"regularMarketPrice": FAKE_PRICES[ticker][0], "regularMarketTime": close_time,
+            "exchangeTimezoneName": tz}
 
 
 class FakeTicker:
@@ -127,6 +172,20 @@ class FakeTicker:
     def get_earnings_dates(self, limit=12):
         return None
 
+    def get_history_metadata(self):
+        return fake_history_metadata(self.ticker)
+
+    @property
+    def recommendations(self):
+        return FAKE_RECOMMENDATIONS.get(self.ticker)
+
+
+class FakeSearch:
+    def __init__(self, query, **kwargs):
+        if query == "boom":
+            raise ConnectionError("simulated search failure")
+        self.quotes = list(FAKE_SEARCH.get(query, []))
+
 
 class BrokenTicker:
     """Simulates yfinance/network failure."""
@@ -136,8 +195,18 @@ class BrokenTicker:
 
 
 def fake_download(tickers, period=None, start=None, **kwargs):
-    """Stands in for yf.download: same data as the (possibly patched) yfinance.Ticker, so tests never hit the net."""
-    return yfinance.Ticker(tickers).history(period=period, start=start)
+    """Stands in for yf.download: same data as the (possibly patched) yfinance.Ticker, so tests never hit the net.
+
+    A single symbol string returns a flat frame; a list returns (field, ticker) MultiIndex columns like yfinance,
+    with unknown symbols left out (yfinance would give all-NaN columns)."""
+    if isinstance(tickers, str):
+        return yfinance.Ticker(tickers).history(period=period, start=start)
+    frames = {t: yfinance.Ticker(t).history(period=period, start=start) for t in tickers}
+    frames = {t: f for t, f in frames.items() if f is not None and not f.empty}
+    if not frames:
+        return pd.DataFrame()
+    df = pd.concat(frames, axis=1)                    # (ticker, field)
+    return df.swaplevel(0, 1, axis=1).sort_index(axis=1)
 
 
 NOT_FOUND_CHART = {"result": None, "error": {"code": "Not Found", "description": "No data found, symbol may be delisted"}}
@@ -149,6 +218,7 @@ def fake_yf(monkeypatch):
 
     monkeypatch.setattr(yfinance, "Ticker", FakeTicker)
     monkeypatch.setattr(yfinance, "download", fake_download)
+    monkeypatch.setattr(yfinance, "Search", FakeSearch)
     # Offline by default: Yahoo's chart endpoint "doesn't know" any symbol the fake yfinance doesn't know, and no sleeping.
     monkeypatch.setattr(data, "_chart_json", lambda ticker, params: NOT_FOUND_CHART)
     monkeypatch.setattr(data, "_sleep", lambda seconds: None)

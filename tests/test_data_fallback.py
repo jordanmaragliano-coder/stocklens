@@ -60,6 +60,7 @@ def _blocked_chart(ticker, params):
 
 def run_app():
     at = AppTest.from_file(APP_PATH, default_timeout=30)
+    at.session_state["ticker"] = "AAPL"
     at.run()
     assert not at.exception, [e.value for e in at.exception]
     return at
@@ -256,3 +257,62 @@ def test_app_renders_real_numbers_via_chart_fallback_when_yfinance_returns_nan(n
     assert metrics["Latest price"] == "200.00 USD"
     assert "nan" not in " ".join(m.value for m in at.metric).lower() and "N/A" not in metrics["Latest price"]
     assert at.metric[0].delta and "nan" not in at.metric[0].delta.lower()
+
+
+# --- unfinalized latest daily bar (cause of "US data a day behind") -------------------------
+def _bars(dates, closes, tz="America/New_York"):
+    idx = pd.DatetimeIndex(pd.to_datetime(dates)).tz_localize(tz)
+    return pd.DataFrame({"Open": [1.0] * len(dates), "High": 1.0, "Low": 1.0, "Close": closes, "Volume": 10},
+                        index=idx)
+
+
+META = {"regularMarketPrice": 352.27, "exchangeTimezoneName": "America/New_York",
+        "regularMarketTime": int(pd.Timestamp("2026-12-09 16:00:01", tz="America/New_York").timestamp())}
+
+
+def test_fill_unfinalized_close_fills_only_the_quote_session():
+    df = _bars(["2026-12-08", "2026-12-09"], [354.05, np.nan])
+    out = data.fill_unfinalized_close(df, META)
+    assert out["Close"].tolist() == [354.05, 352.27]
+    assert np.isnan(df["Close"].iloc[-1])                                      # input not mutated
+    # also accepts yfinance's Timestamp form of regularMarketTime
+    meta_ts = {**META, "regularMarketTime": pd.Timestamp("2026-12-09 16:00:01", tz="America/New_York")}
+    assert data.fill_unfinalized_close(df, meta_ts)["Close"].iloc[-1] == 352.27
+
+
+@pytest.mark.parametrize("df,meta", [
+    (_bars(["2026-12-08", "2026-12-09"], [354.05, 350.0]), META),             # already final: never overwritten
+    (_bars(["2026-12-07", "2026-12-08"], [349.0, np.nan]), META),             # NaN bar isn't the quote's session
+    (_bars(["2026-12-08", "2026-12-09"], [354.05, np.nan]), {}),              # no metadata
+    (_bars(["2026-12-08", "2026-12-09"], [354.05, np.nan]), {**META, "regularMarketPrice": None}),
+    (_bars(["2026-12-08", "2026-12-09"], [354.05, np.nan]), {**META, "regularMarketTime": "garbage"}),
+    (pd.DataFrame(), META),
+])
+def test_fill_unfinalized_close_leaves_other_cases_alone(df, meta):
+    out = data.fill_unfinalized_close(df, meta)
+    assert out.equals(df) or (out.empty and df.empty)
+
+
+def test_fill_uses_exchange_date_not_utc_date():
+    # 4:00 PM New York on Dec 9 is already Dec 9 21:00 UTC; a late quote at 8 PM NY is Dec 10 in UTC
+    late = {**META, "regularMarketTime": int(pd.Timestamp("2026-12-09 20:00", tz="America/New_York").timestamp())}
+    out = data.fill_unfinalized_close(_bars(["2026-12-08", "2026-12-09"], [354.05, np.nan]), late)
+    assert out["Close"].iloc[-1] == 352.27
+
+
+def test_fetch_history_keeps_latest_session_with_unfinalized_bar(monkeypatch):
+    import conftest
+    monkeypatch.setattr(conftest, "FAKE_UNFINALIZED", {"AAPL"})
+    raw = FakeTicker("AAPL").history(period="1mo")
+    assert np.isnan(raw["Close"].iloc[-1])                                     # what Yahoo sends
+    df = data.fetch_history("AAPL", period="1mo")
+    assert df.index[-1] == raw.index[-1] and df["Close"].iloc[-1] == 200.0      # not dropped, filled from metadata
+
+
+def test_chart_endpoint_path_also_fills_unfinalized_bar():
+    chart = chart_json(n=5, price=200.0)
+    result = chart["result"][0]
+    result["indicators"]["quote"][0]["close"][-1] = None
+    result["meta"]["regularMarketTime"] = result["timestamp"][-1] + 6 * 3600   # later the same exchange day
+    df = data.parse_chart_history(chart)
+    assert len(df) == 5 and df["Close"].iloc[-1] == 200.0

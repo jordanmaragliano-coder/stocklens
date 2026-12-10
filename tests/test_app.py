@@ -1,6 +1,7 @@
 """Headless tests of the full Streamlit page (streamlit.testing.AppTest) with fake yfinance + fake Claude."""
 
 import json
+import re
 
 import pytest
 import yfinance
@@ -10,13 +11,20 @@ import ai
 from conftest import APP_PATH, BrokenTicker
 
 
-def run_app(ticker=None):
+def run_app(ticker="AAPL"):
+    """Open the app on a stock page (ticker=None -> Home)."""
     at = AppTest.from_file(APP_PATH, default_timeout=30)
-    at.run()
     if ticker:
-        at.sidebar.text_input[0].set_value(ticker).run()
+        at.session_state["ticker"] = ticker
+    at.run()
     assert not at.exception, [e.value for e in at.exception]
     return at
+
+
+def switch_ticker(at, ticker):
+    at.session_state["ticker"] = ticker
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
 
 
 def values(elems):
@@ -39,6 +47,8 @@ def test_dashboard_renders(no_key):
     assert metrics["Market cap"] == "3.00T USD"
     assert metrics["Dividend yield"] == "0.45%"
     assert at.sidebar.radio[0].options == ["Beginner", "Intermediate", "Advanced"]
+    assert [t.label for t in at.tabs] == ["Overview", "Fundamentals", "Performance", "News", "AI Research",
+                                          "Ask StockLens"]
     assert any("Not financial advice" in i for i in values(at.info))       # neutral style now
     assert not any("Not financial advice" in w for w in values(at.warning))
     assert "Current price" not in metrics
@@ -69,7 +79,7 @@ def test_tsx_ticker_in_cad(no_key):
 def test_bad_ticker_shows_error(no_key):
     at = run_app("ZZZZNOTREAL")
     assert any("No data found" in e for e in values(at.error))
-    assert not at.metric
+    assert not at.metric and not at.tabs
 
 
 def test_yfinance_failure_shows_warning(no_key, monkeypatch):
@@ -82,7 +92,7 @@ def test_yfinance_failure_shows_warning(no_key, monkeypatch):
     monkeypatch.setattr(data, "_chart_json", blocked)
     at = run_app()
     assert any("Couldn't load market data right now" in w for w in values(at.warning))
-    assert not at.metric
+    assert not at.metric and not at.tabs
 
 
 # --- risk flags + headlines ---------------------------------------------------
@@ -241,7 +251,7 @@ def test_chat_resets_when_ticker_changes(with_key):
     at = run_app()
     at.chat_input[0].set_value("What is P/E?").run()
     assert len(at.session_state["chat_messages"]) == 2
-    at.sidebar.text_input[0].set_value("SHOP.TO").run()
+    switch_ticker(at, "SHOP.TO")
     assert at.session_state["chat_messages"] == []
     assert not at.chat_message
     at.chat_input[0].set_value("What is P/E?").run()
@@ -268,3 +278,245 @@ def test_clear_chat_button(with_key):
     at.chat_input[0].set_value("What is P/E?").run()
     next(b for b in at.button if b.label == "Clear chat").click().run()
     assert at.session_state["chat_messages"] == []
+
+
+# --- Home / Discover ------------------------------------------------------------------
+def labels(at):
+    return [b.label for b in at.button]
+
+
+def test_home_is_default_with_snapshot_movers_and_browse(no_key):
+    at = run_app(None)
+    assert "Discover" in [t.value for t in at.title]
+    metrics = {m.label: m.value for m in at.metric}
+    for label in ["S&P 500", "Nasdaq", "Dow Jones", "S&P/TSX", "Bitcoin"]:
+        assert label in metrics and metrics[label] != "N/A"
+    assert metrics["Bitcoin"] == "90,000.00"
+    assert "Latest price" not in metrics and not at.chat_input           # no stock page
+    assert at.radio(key="movers_index").options == ["S&P 500", "Nasdaq 100", "TSX 60"]
+    assert any("S&P 100" in c.value for c in at.caption)                  # subset is disclosed in the UI
+    tab_labels = [t.label for t in at.tabs]
+    for group in ["US large caps", "Canada (TSX)", "Tech", "ETFs", "Crypto"]:
+        assert group in tab_labels
+    assert any("BTC-USD" in b for b in labels(at)) and any("XIU.TO" in b for b in labels(at))
+    assert at.sidebar.button[0].disabled                                  # already home
+
+
+def movers_loaded(at):
+    m = next(re.search(r"Loaded (\d+) of (\d+) stocks", c.value) for c in at.caption if "Loaded" in c.value)
+    return int(m.group(1)), int(m.group(2))
+
+
+def test_home_movers_from_fake_prices(no_key):
+    at = run_app(None)
+    gainers = [b for b in labels(at) if b.startswith("**NVDA**")]
+    losers = [b for b in labels(at) if b.startswith("**TSLA**")]
+    assert gainers or losers                                              # fake members loaded
+    loaded = movers_loaded(at)
+    assert loaded[0] == 6 and 98 <= loaded[1] <= 104                     # partial load (S&P 100): AAPL MSFT NVDA AMZN TSLA JPM
+    at.radio(key="movers_index").set_value("TSX 60").run()
+    assert not at.exception
+    assert any(b.startswith("**RY.TO**") or b.startswith("**TD.TO**") for b in labels(at))
+
+
+def test_home_movers_full_sp500_toggle(no_key):
+    at = run_app(None)
+    at.toggle(key="movers_full").set_value(True).run()
+    assert not at.exception
+    assert movers_loaded(at)[1] > 490                                     # whole S&P 500 requested
+
+
+def test_home_blocked_shows_friendly_messages(no_key, monkeypatch):
+    import data
+    import pandas as pd
+
+    def blocked(ticker, params):
+        raise data.DataUnavailable("blocked")
+
+    monkeypatch.setattr(yfinance, "download", lambda *a, **k: pd.DataFrame())
+    monkeypatch.setattr(yfinance, "Ticker", BrokenTicker)                 # batch fetches go through Ticker.history
+    monkeypatch.setattr(data, "_chart_json", blocked)
+    at = run_app(None)
+    info = " ".join(values(at.info))
+    assert "market snapshot is unavailable right now" in info
+    assert "Couldn't load this week's movers right now" in info
+    assert not at.error and any("AAPL" in b for b in labels(at))         # browse + search still work
+
+
+def test_click_browse_button_opens_stock(no_key):
+    at = run_app(None)
+    at.button(key="browse_US large caps_AAPL").click().run()
+    assert not at.exception
+    assert {m.label: m.value for m in at.metric}["Latest price"] == "200.00 USD"
+    assert at.query_params["ticker"] == ["AAPL"] or at.query_params["ticker"] == "AAPL"
+    at.sidebar.button[0].click().run()                                    # Home button
+    assert at.session_state["ticker"] is None and "Discover" in [t.value for t in at.title]
+
+
+def test_deep_link_query_param_opens_stock(no_key):
+    at = AppTest.from_file(APP_PATH, default_timeout=30)
+    at.query_params["ticker"] = "shop.to"
+    at.run()
+    assert not at.exception
+    assert {m.label: m.value for m in at.metric}["Latest price"] == "100.00 CAD"
+
+
+# --- search ---------------------------------------------------------------------------------
+def search(at, text):
+    at.text_input(key="search_query").set_value(text).run()
+    assert not at.exception, [e.value for e in at.exception]
+    return [b for b in at.button if b.key and b.key.startswith("search_")]
+
+
+@pytest.mark.parametrize("page", [None, "SHOP.TO"])
+def test_search_by_company_name_from_both_pages(no_key, page):
+    at = run_app(page)
+    results = search(at, "apple")
+    assert [b.key for b in results] == ["search_AAPL"]
+    results[0].click().run()
+    assert {m.label: m.value for m in at.metric}["Latest price"] == "200.00 USD"
+    assert at.text_input(key="search_query").value == ""                  # box cleared after picking
+
+
+def test_search_suggests_both_listings(no_key):
+    at = run_app(None)
+    assert {b.key for b in search(at, "shopify")} >= {"search_SHOP", "search_SHOP.TO"}
+    assert {b.key for b in search(at, "royal bank")} >= {"search_RY", "search_RY.TO"}
+
+
+def test_search_yahoo_fallback_and_no_match(no_key, monkeypatch):
+    import conftest
+    monkeypatch.setitem(conftest.FAKE_SEARCH, "lightspeed", [
+        {"symbol": "LSPD.TO", "longname": "Lightspeed Commerce Inc.", "quoteType": "EQUITY", "exchDisp": "Toronto"}])
+    at = run_app(None)
+    assert [b.key for b in search(at, "lightspeed")] == ["search_LSPD.TO"]
+    assert any("Yahoo Finance search" in c.value for c in at.caption)
+    search(at, "no such company anywhere")
+    assert any("No matches" in i for i in values(at.info))
+
+
+def test_search_raw_ticker_and_yahoo_failure_do_not_crash(no_key):
+    at = run_app(None)
+    results = search(at, "boom")                                          # FakeSearch raises for "boom"
+    assert [b.key for b in results] == ["search_raw"]
+    results[0].click().run()
+    assert at.session_state["ticker"] == "BOOM"
+    assert any("No data found for **BOOM**" in e for e in values(at.error))
+
+
+# --- stock tabs --------------------------------------------------------------------------
+def test_fundamentals_tab_values_meanings_and_analysts(no_key):
+    at = run_app()
+    metrics = {m.label: m.value for m in at.metric}
+    assert metrics["P/E (forward)"] == "27.00x"
+    assert metrics["Gross margin"] == "46.20%"
+    assert metrics["Debt / Equity"] == "1.50x"
+    assert metrics["Total debt (USD)"] == "100B"                          # short value, currency in the label
+    assert metrics["Mean price target (USD)"] == "230.00" and metrics["Analysts with price targets"] == "40"
+    assert not any(m.label.startswith("Target range") for m in at.metric)  # two-line card instead of a metric
+    assert any("Target range (USD)" in v and "**Low** 180.00" in v and "**High** 280.00" in v
+               for v in values(at.markdown))
+    captions = " ".join(c.value for c in at.caption)
+    assert "Price ÷ the last 12 months of earnings per share" in captions
+    assert "40 ratings: Strong buy: 10" in captions and "none of this is advice" in captions
+    assert "The counts differ" not in captions                            # 40 targets, 40 ratings: same count
+
+
+def test_fundamentals_tab_missing_values_show_na(no_key):
+    at = run_app("SHOP.TO")                                               # fake has no fundamentals
+    metrics = {m.label: m.value for m in at.metric}
+    for label in ["P/E (forward)", "Gross margin", "Revenue growth (YoY)", "Debt / Equity",
+                  "Total cash (CAD)"]:
+        assert metrics[label] == "N/A"
+    assert "Not reported for this symbol" in " ".join(c.value for c in at.caption)
+    assert any("No analyst coverage data" in i for i in values(at.info))
+
+
+def test_performance_tab_vs_index(no_key):
+    at = run_app()
+    table = at.dataframe[-1].value
+    assert list(table.columns) == ["AAPL", "S&P 500", "Difference"]
+    assert list(table.index) == ["1W", "1M", "YTD", "1Y"]
+    assert all(v != "N/A" for v in table["S&P 500"])
+    at = run_app("SHOP.TO")
+    assert list(at.dataframe[-1].value.columns) == ["SHOP.TO", "S&P/TSX Composite", "Difference"]
+
+
+def test_performance_tab_benchmark_unavailable(no_key, monkeypatch):
+    import conftest
+    monkeypatch.delitem(conftest.FAKE_PRICES, "^GSPC")
+    at = run_app()
+    assert any("Couldn't load S&P 500 data right now" in i for i in values(at.info))
+    assert all(v == "N/A" for v in at.dataframe[-1].value["S&P 500"])
+
+
+def test_summary_payload_has_new_fields(with_key):
+    at = run_app()
+    next(b for b in at.button if "Generate" in b.label).click().run()
+    call = with_key.calls[0]
+    assert call["max_tokens"] == ai.SUMMARY_MAX_TOKENS
+    assert "**What the company does**" in call["system"] and "**Bear points**" in call["system"]
+    msg = call["messages"][0]["content"]
+    payload = json.loads(msg[len("<data>"):msg.index("</data>")])
+    assert payload["performance_vs_benchmark"]["benchmark"] == "S&P 500"
+    assert payload["performance_vs_benchmark"]["periods"][0]["benchmark_return_pct"] is not None
+    assert payload["fundamentals"]["valuation"]["forward_pe_ratio"] == 27.0
+    assert payload["benchmark_valuation"]["benchmark_trailing_pe_ratio"] == 27.5
+    assert payload["analyst_views"]["rating_breakdown_latest_month"]["counts"]["strongBuy"] == 10
+    assert payload["analyst_views"]["price_targets_and_consensus"]["number_of_analysts_with_price_targets"] == 40
+    assert payload["company_profile"]["industry"] == "Consumer Electronics"
+
+
+def test_analyst_counts_from_different_sources_labelled(no_key, monkeypatch):
+    import conftest
+    import pandas as pd
+    info = {**conftest.FAKE_INFO["SHOP.TO"], "numberOfAnalystOpinions": 3, "targetMeanPrice": 226.26,
+            "recommendationKey": "buy"}
+    monkeypatch.setitem(conftest.FAKE_INFO, "SHOP.TO", info)
+    monkeypatch.setitem(conftest.FAKE_RECOMMENDATIONS, "SHOP.TO", pd.DataFrame(
+        {"period": ["0m"], "strongBuy": [11], "buy": [31], "hold": [12], "sell": [1], "strongSell": [0]}))
+    at = run_app("SHOP.TO")
+    metrics = {m.label: m.value for m in at.metric}
+    assert metrics["Analysts with price targets"] == "3" and "Analysts covering" not in metrics
+    captions = " ".join(c.value for c in at.caption)
+    assert "55 ratings: Strong buy: 11" in captions
+    assert "The counts differ (3 vs 55)" in captions and "separate datasets" in captions
+
+
+# --- data freshness fixes --------------------------------------------------------------------
+def test_unfinalized_us_bar_does_not_put_the_page_a_day_behind(no_key, monkeypatch):
+    import conftest
+    monkeypatch.setattr(conftest, "FAKE_UNFINALIZED", {"AAPL", "^GSPC"})
+    at = run_app("AAPL")
+    captions = " ".join(c.value for c in at.caption)
+    assert f"Through the close of {conftest.TODAY:%b %d, %Y}" in captions
+    table = at.dataframe[-1].value
+    assert table.loc["1W", "AAPL"] != "N/A" and table.loc["1W", "S&P 500"] != "N/A"
+
+
+def test_snapshot_shows_a_date_per_card(no_key):
+    import conftest
+    at = run_app(None)
+    captions = [c.value for c in at.caption]
+    day = f"{conftest.TODAY:%b %d}"
+    assert sum(c.startswith(f"{day} close · vs ") for c in captions) == 4                # 4 stock indexes
+    assert any(c.startswith(f"{day} UTC (24/7, day in progress)") for c in captions)    # Bitcoin, labelled
+    assert not any("(as of" in c for c in captions)                                     # old single date gone
+
+
+def test_movers_caption_reports_skipped_stale_symbols(no_key, monkeypatch):
+    import market
+    import numpy as np
+    import pandas as pd
+    idx = pd.date_range("2026-11-16", "2026-12-09", freq="B")
+    closes = pd.DataFrame({"RY.TO": np.linspace(100, 110, len(idx)), "TD.TO": np.linspace(80, 70, len(idx)),
+                           "BIP-UN.TO": np.linspace(40, 60, len(idx))}, index=idx)
+    closes.loc[closes.index > "2026-11-30", "BIP-UN.TO"] = np.nan
+    monkeypatch.setattr(market, "load_closes", lambda symbols, period: closes)
+    at = run_app(None)
+    at.radio(key="movers_index").set_value("TSX 60").run()
+    assert not at.exception
+    assert not any(b.startswith("**BIP-UN.TO**") for b in labels(at) if "·" in b and "%" in b)
+    caption = next(c.value for c in at.caption if "Loaded" in c.value)
+    assert "close on Dec 09 vs the last close at least 7 days earlier (Dec 02)" in caption
+    assert "skipped 1 with no recent prices (BIP-UN.TO)" in caption

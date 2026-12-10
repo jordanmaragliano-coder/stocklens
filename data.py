@@ -62,9 +62,46 @@ def clean_history(df) -> pd.DataFrame:
     return df
 
 
+def fill_unfinalized_close(df: pd.DataFrame, meta: dict | None) -> pd.DataFrame:
+    """Fill in the latest session's close when Yahoo hasn't finalized the daily bar yet.
+
+    For a while after the US close, Yahoo's daily chart returns today's bar with Open/High/Low/Volume but
+    Close = null; the official close is only in the response metadata (regularMarketPrice at regularMarketTime).
+    Without this, clean_history drops that row and everything (chart, returns, movers) is a day behind.
+    Only the LAST row is touched, only if its Close is missing and its date is the quote's trading date
+    (in the exchange's time zone). An existing Close is never overwritten.
+    """
+    if not isinstance(df, pd.DataFrame) or df.empty or "Close" not in df.columns or not meta:
+        return df
+    price = _num(meta.get("regularMarketPrice"))
+    when = meta.get("regularMarketTime")
+    if price is None or when is None or not pd.isna(df["Close"].iloc[-1]):
+        return df
+    try:
+        ts = pd.Timestamp(when, unit="s", tz="UTC") if isinstance(when, (int, float)) else pd.Timestamp(when)
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        tz = meta.get("exchangeTimezoneName") or getattr(df.index, "tz", None) or "UTC"
+        session = ts.tz_convert(tz).date()
+        last = pd.Timestamp(df.index[-1])
+        last_date = (last.tz_convert(tz) if last.tzinfo else last).date()
+    except Exception:  # noqa: BLE001 - odd metadata: leave the frame alone
+        return df
+    if last_date != session:
+        return df
+    df = df.copy()
+    df.iloc[-1, df.columns.get_loc("Close")] = price
+    return df
+
+
 def _history_via_ticker(ticker: str, period: str | None, start: str | None) -> pd.DataFrame:
     t = yf.Ticker(ticker)
-    return t.history(start=start, auto_adjust=False) if start else t.history(period=period, auto_adjust=False)
+    df = t.history(start=start, auto_adjust=False) if start else t.history(period=period, auto_adjust=False)
+    try:
+        meta = t.get_history_metadata()  # from the same chart response: no extra request
+    except Exception:  # noqa: BLE001
+        meta = None
+    return fill_unfinalized_close(df, meta)
 
 
 def _history_via_download(ticker: str, period: str | None, start: str | None) -> pd.DataFrame:
@@ -119,7 +156,8 @@ def parse_chart_history(chart: dict) -> pd.DataFrame:
         ok = isinstance(values, list) and len(values) == len(index)
         columns[col] = pd.to_numeric(pd.Series(values, dtype="object"), errors="coerce").to_numpy() if ok else float("nan")
     df = pd.DataFrame(columns, index=index)
-    return clean_history(df[~df.index.duplicated(keep="last")])
+    df = fill_unfinalized_close(df[~df.index.duplicated(keep="last")], result.get("meta"))
+    return clean_history(df)
 
 
 def _history_via_chart(ticker: str, period: str | None, start: str | None) -> pd.DataFrame:
@@ -334,6 +372,16 @@ def load_next_earnings(ticker: str) -> dt.date | None:
 
     upcoming = sorted(d for d in candidates if d >= today)
     return upcoming[0] if upcoming else None
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_recommendations(ticker: str) -> pd.DataFrame | None:
+    """Analyst rating counts by month (yfinance `Ticker.recommendations`), or None. Never raises."""
+    try:
+        recs = yf.Ticker(ticker).recommendations
+    except Exception:  # noqa: BLE001
+        return None
+    return recs if isinstance(recs, pd.DataFrame) and not recs.empty else None
 
 
 # ---------------------------------------------------------------------------

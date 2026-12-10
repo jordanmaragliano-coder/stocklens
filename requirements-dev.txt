@@ -1,3 +1,4 @@
 # Development / testing only. Not needed on Streamlit Cloud.
 -r requirements.txt
 pytest>=8.0
+lxml>=5.0          # only for scripts/build_universe.py (pandas.read_html)
