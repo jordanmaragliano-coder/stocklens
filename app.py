@@ -3,12 +3,26 @@
 Routing: no stock selected -> Home / Discover (views/home.py); otherwise the Stock page (views/stock.py).
 """
 
+import os
+import sys
+
 import streamlit as st
 
-import ai
-import universe
-from views import home, stock
-from views.common import current_ticker, go_home, init_state, render_search
+# After a deploy, the running process may still hold OLD versions of our modules (see reload_guard.py).
+# Drop them if their files changed, so the imports below load the current code. The guard itself is always
+# re-imported fresh, so it can't go stale either.
+_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.modules.pop("reload_guard", None)
+import reload_guard  # noqa: E402
+
+reload_guard.purge_stale_local_modules(_APP_DIR)
+
+import ai  # noqa: E402
+import universe  # noqa: E402
+from views import home, stock  # noqa: E402
+from views.common import current_ticker, go_home, init_state, render_search  # noqa: E402
+
+reload_guard.stamp_local_modules(_APP_DIR)
 
 st.set_page_config(page_title="StockLens", page_icon="📈", layout="wide")
 init_state()
