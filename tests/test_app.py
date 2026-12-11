@@ -47,8 +47,7 @@ def test_dashboard_renders(no_key):
     assert metrics["Market cap"] == "3.00T USD"
     assert metrics["Dividend yield"] == "0.45%"
     assert at.sidebar.radio[0].options == ["Beginner", "Intermediate", "Advanced"]
-    assert [t.label for t in at.tabs] == ["Overview", "Fundamentals", "Performance", "News", "AI Research",
-                                          "Ask StockLens"]
+    assert [t.label for t in at.tabs] == ["Overview", "Fundamentals", "Performance", "News"]
     assert any("Not financial advice" in i for i in values(at.info))       # neutral style now
     assert not any("Not financial advice" in w for w in values(at.warning))
     assert "Current price" not in metrics
@@ -156,7 +155,7 @@ def test_no_key_friendly_messages_and_no_crash(no_key, fake_claude):
 def test_summary_button_gated_and_cached(with_key):
     at = run_app()
     assert with_key.calls == []                                 # nothing on page load
-    gen = lambda: next(b for b in at.button if "Generate" in b.label)  # noqa: E731
+    gen = lambda: at.button(key="generate_summary")  # noqa: E731
     gen().click().run()
     assert len(with_key.calls) == 1
     call = with_key.calls[0]
@@ -457,7 +456,8 @@ def test_summary_payload_has_new_fields(with_key):
     next(b for b in at.button if "Generate" in b.label).click().run()
     call = with_key.calls[0]
     assert call["max_tokens"] == ai.SUMMARY_MAX_TOKENS
-    assert "**What the company does**" in call["system"] and "**Bear points**" in call["system"]
+    assert call["output_config"]["format"]["type"] == "json_schema"
+    assert "**What the company does**" in call["system"] and "**Risks**" in call["system"]
     msg = call["messages"][0]["content"]
     payload = json.loads(msg[len("<data>"):msg.index("</data>")])
     assert payload["performance_vs_benchmark"]["benchmark"] == "S&P 500"

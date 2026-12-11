@@ -1,6 +1,6 @@
 # StockLens 📈
 
-StockLens is a stock research dashboard built with Streamlit. Start on the **Discover** page to see what the market is doing, or search for any company by name ("apple", "royal bank", "shopify") or ticker (`AAPL`, `SHOP.TO`). Each stock gets a tabbed research page with fundamentals, performance vs the market, news, an AI research summary and a chat assistant, written for your experience level.
+StockLens is a stock research dashboard built with Streamlit. Start on the **Discover** page to see what the market is doing, or search for any company by name ("apple", "royal bank", "shopify") or ticker (`AAPL`, `SHOP.TO`). Each stock page opens with an AI summary (a one-sentence takeaway, key numbers and short cards) and a chat, both written for your experience level, followed by tabs with the chart, fundamentals, performance vs the market and news.
 
 > ⚠️ **Disclaimer: educational use only, not financial advice.** StockLens summarizes public market data for learning purposes. It does not recommend buying, selling, or holding any security, and it does not predict prices. AI-generated text can contain mistakes. Always check the numbers and do your own research.
 
@@ -15,14 +15,21 @@ StockLens is a stock research dashboard built with Streamlit. Start on the **Dis
 
 The selected stock is kept in the URL (`?ticker=AAPL`), so you can bookmark or refresh a stock page. The sidebar has a **Home / Discover** button.
 
-### Stock page (tabs)
+### Stock page
+
+**AI first.** Right under the price header:
+
+- **Quick takeaway:** a bold one-sentence description of where the stock stands (never advice), then a row of tiles: price, 1-year return, trailing P/E and analyst consensus. An ETF shows its expense ratio and yield instead of the last two, a coin its market cap and 24h volume. The tiles are built in code from the data (`summary.tiles`), never from the model's text, and show even before a summary is generated. Missing values say N/A, with the reason in the tooltip.
+- **Cards:** *What the company does, Recent performance vs market, Valuation, Financial health, What the news says, Strengths* (green), *Risks* (red) and *What to watch next* (blue), each with 2-4 short bullets. The disclaimer stays visible above them.
+- **Risk flags** and **Data sent to the AI** (with the **Data sources** lines), in expanders. The risk-flag label shows the number of warnings.
+- **Ask the AI about …:** the chat, with three one-click starter questions that fit the type of security (none asks for advice).
+
+Below that, the tabs:
 
 - **Overview:** price, daily change, the "Data as of …" stamp, a chart with a period picker, key stat cards and 1/3/6/12-month returns.
-- **Fundamentals:** valuation (P/E trailing and forward, price/sales, price/book), profitability (gross, operating and net margins, ROE), growth (revenue and earnings), and balance sheet (total debt, total cash, debt/equity, current ratio). Each metric has a one-line plain-English meaning. Values StockLens computed itself carry a small 🧮 source label (e.g. "computed from SEC filings (price ÷ (net income ÷ shares), 4 quarters to …)"), and a missing value says *why* it's missing. A **Data sources** line under the cards shows which layer filled each group (see [Where fundamentals come from](#where-fundamentals-come-from)). For ETFs and cryptocurrencies the tab says fundamentals don't apply and shows what does instead: expense ratio, yield, total assets, the P/E of the fund's holdings and the 52-week range for an ETF; market cap, circulating/max supply and 24h volume for a coin. There's also a "What analysts say" section, labelled as third-party opinions. It has two clearly separated parts because Yahoo collects them in different datasets that cover different analysts: **price targets & consensus** (with the number of analysts that have targets) and **this month's rating breakdown** (with its own total). If the two counts differ, a note explains why (e.g. SHOP.TO: 3 analysts with targets vs 55 ratings).
+- **Fundamentals:** valuation (P/E trailing and forward, price/sales, price/book), profitability (gross, operating and net margins, ROE), growth (revenue and earnings), and balance sheet (total debt, total cash, debt/equity, current ratio). For banks, insurers and other financial companies, StockLens doesn't compute debt/equity or the current ratio: the cards say "Not meaningful for banks" (Yahoo's own value is shown if it has one). Each metric has a one-line plain-English meaning. Values StockLens computed itself carry a small 🧮 source label (e.g. "computed from SEC filings (price ÷ (net income ÷ shares), 4 quarters to …)"), and a missing value says *why* it's missing. A **Data sources** line under the cards shows which layer filled each group (see [Where fundamentals come from](#where-fundamentals-come-from)). For ETFs and cryptocurrencies the tab says fundamentals don't apply and shows what does instead: expense ratio, yield, total assets, the P/E of the fund's holdings and the 52-week range for an ETF; market cap, circulating/max supply and 24h volume for a coin. There's also a "What analysts say" section, labelled as third-party opinions. It has two clearly separated parts because Yahoo collects them in different datasets that cover different analysts: **price targets & consensus** (with the number of analysts that have targets) and **this month's rating breakdown** (with its own total). If the two counts differ, a note explains why (e.g. SHOP.TO: 3 analysts with targets vs 55 ratings).
 - **Performance:** 1W / 1M / YTD / 1Y returns vs the **S&P 500**, or vs the **S&P/TSX Composite** for `.TO` tickers. Shown as a table and a bar chart, with the difference in percentage points. Both series are cut at their latest common date, so the windows always match. Also shows volatility, max drawdown and the 52-week position.
 - **News:** filtered headlines with dates and sources (see below).
-- **AI Research:** the AI summary, the "Data sent to the AI" panel with a **Data sources** line under it, and the risk flags.
-- **Ask StockLens:** the chat assistant.
 
 ### Details
 
@@ -40,8 +47,10 @@ The selected stock is kept in the URL (`?ticker=AAPL`), so you can bookmark or r
 
 - **Recent headlines:** shown as information (blue), not as a risk flag, with links. They are filtered so only headlines about the selected company are shown (see below).
 
-- **AI research summary:** pick Beginner, Intermediate or Advanced in the sidebar. The summary comes from Claude (`claude-haiku-5-5`). It always has these sections: *What the company does, Recent performance vs market, Valuation, Financial health, What the news says, Bull points (3), Bear points (3), What to watch next*. Every claim has to cite a number from the data. The API is only called when you click the button, and results are cached. A summary sends about 3,000 input tokens and allows up to 6,000 output tokens, including thinking (the chat allows 4,000).
+- **AI research summary:** pick Beginner, Intermediate or Advanced in the sidebar. The summary comes from Claude (`claude-haiku-5-5`). Every claim has to cite a number from the data. The API is only called when you click the button (it never generates by itself, so visitors don't spend your credits). Complete summaries are cached for an hour, and the one on screen stays for the session, through tab clicks and quote refreshes; a note says when the page has newer data than the summary. A summary sends about 7,500 input tokens and allows up to 4,000 output tokens, like the chat (a complete one takes about 1,200: the model's hidden thinking is switched off because it could use up the whole limit).
 - **Chat assistant:** ask questions about the selected stock. It gets the same data as the summary, including fundamentals, performance vs the index and analyst views. History resets when you change ticker, and only the last 8 messages are sent to the API.
+
+- **Structured reply:** the summary is requested as JSON with the API's structured outputs (`summary.SCHEMA`), and `summary.parse` is deliberately forgiving: it strips code fences and extra text, accepts missing sections, and recovers the whole bullets from a reply that was cut off. Whatever is usable becomes cards, with a note about what's missing; the model writes the takeaway, Strengths, Risks and What to watch first, so hitting the length limit only costs descriptive sections (the page says so); a reply that can't be parsed at all is shown as plain text. Incomplete replies aren't cached.
 
 ### How headlines are filtered
 
@@ -80,7 +89,7 @@ Later layers only run for fields the earlier ones left empty, so a normal local 
 
 **Caching:** each layer caches only **successful** responses, for 1 hour (`st.cache_data`; exceptions aren't cached). `.info` results without a quote aren't cached either. A layer that failed is skipped for 2 minutes (`FAILURE_COOLDOWN_SECONDS`) so a blocked source isn't re-requested on every Streamlit rerun. After that it's tried again.
 
-**Transparency:** the Fundamentals tab and the AI Research tab show a **Data sources** line per group (e.g. "Fundamentals: computed from Yahoo statements (13), missing (1)") and the status of every layer tried. The AI payload has the same `data_sources`, plus `computed_values` (how each computed value was made) and `missing_reasons`.
+**Transparency:** the Fundamentals tab and the "Data sent to the AI" panel show a **Data sources** line per group (e.g. "Fundamentals: computed from Yahoo statements (13), missing (1)") and the status of every layer tried. The AI payload has the same `data_sources`, plus `computed_values` (how each computed value was made) and `missing_reasons`.
 
 ### How the AI stays grounded
 
@@ -88,8 +97,9 @@ Later layers only run for fields the earlier ones left empty, so a normal local 
 - **Security type:** the payload has `security_type` (EQUITY, ETF, CRYPTOCURRENCY, ...). For anything but a stock, the company-only fields are left out, `type_specific_stats` holds what applies, and `TYPE_RULES` tells the model not to write "P/E not available"-style points for a coin or a fund.
 - **Big money amounts** (market cap, total debt, total cash, an ETF's total assets, a coin's 24h volume) are sent as ready-made strings with their currency, like `"94.5B USD"`, and the model is told to keep that format.
 - **Valuation comparisons** may only use data in the payload: the benchmark P/E (from an ETF that tracks the index: `SPY` for the S&P 500, `XIU.TO` for the TSX, because Yahoo has no P/E for an index) and the stock's own forward P/E. The company's *past* P/E isn't available from yfinance, so the model is told to say so rather than guess.
+- **Financial companies:** the payload marks debt/equity and the current ratio as "not meaningful" and `FINANCIALS_RULE` tells the model not to judge by them.
 - **Analyst targets and ratings** are reported only as third-party opinions. The payload keeps the two Yahoo sources apart (`price_targets_and_consensus` with `number_of_analysts_with_price_targets`, and `rating_breakdown_latest_month` with `total_ratings`). The model is told never to add the counts together or treat them as the same analysts. It must never adopt the opinions or turn them into its own target or recommendation.
-- The summary and chat share the same rules (`GROUNDING_RULES`, `UNITS_RULES`, `HEADLINE_RULES`, `NO_DISCLAIMER_RULE` in `ai.py`):
+- The summary and chat share the same rules (`GROUNDING_RULES`, `UNITS_RULES`, `HEADLINE_RULES`, `FINANCIALS_RULE`, `NO_DISCLAIMER_RULE` in `ai.py`):
   - Use only the data, and say *"not available in the data"* instead of guessing.
   - No outside benchmarks, such as market averages or "typical" levels. Comparisons must use values in the data, like the benchmark returns and P/E, the risk-flag thresholds or the 52-week range.
   - Money is written with the data's currency code (e.g. "220.12 CAD", "94.5B USD"), never "$". P/E, beta and percentages never get a currency sign.
@@ -161,7 +171,8 @@ STOCKLENS_LIVE=1 pytest tests/test_live.py
 app.py                    entry point: page config, sidebar, search box, routing (Home vs Stock page)
 views/common.py           navigation state (?ticker= in the URL), search box, disclaimer
 views/home.py             Discover page: market snapshot, weekly movers, browse by group
-views/stock.py            Stock page and its tabs
+views/stock.py            Stock page: price header, AI panel, tabs
+views/ai_panel.py         AI summary (takeaway, tiles, cards), risk flags, data panel, chat
 universe.py               loads assets/universe.csv, name/ticker search, Yahoo search fallback, browse groups
 market.py                 parallel batch of closes, snapshot, weekly movers (+ stale filter), performance vs index
 company_data.py           layered fundamentals: yfinance info -> direct quoteSummary -> statements/price history -> SEC
@@ -169,6 +180,7 @@ fundamentals.py           fundamentals + analyst views + ETF/crypto stats (unit 
 formatting.py             number formatting helpers (all return "N/A" for missing values)
 data.py                   per-ticker yfinance fetching (cached, with fallbacks), news filter, earnings date, metrics
 risk.py                   rule-based risk flags + thresholds
+summary.py                AI summary structure: sections, JSON schema, parser, tiles, starter questions
 ai.py                     prompts, grounding rules, advice safety net, Claude API calls
 assets/universe.csv       searchable symbol list (symbol, name, groups, sector, country, aliases)
 scripts/build_universe.py rebuilds universe.csv from Wikipedia's index constituent lists

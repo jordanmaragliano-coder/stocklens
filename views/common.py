@@ -17,7 +17,7 @@ from formatting import md_safe
 DISCLAIMER = (
     "**Educational use only. Not financial advice.** StockLens summarizes public market data for learning purposes. "
     "It does not recommend buying, selling, or holding any security. AI-generated text can contain mistakes, "
-    "so always check the numbers on the other tabs and do your own research."
+    "so always check the numbers in the tabs below and do your own research."
 )
 SEARCH_KEY = "search_query"
 _TICKER_RE = re.compile(r"^\^?[A-Za-z0-9][A-Za-z0-9.\-=]{0,14}$")
@@ -87,3 +87,14 @@ def render_search(df: pd.DataFrame) -> None:
             "ticker. Canadian listings use `.TO` (e.g. `SHOP.TO`).",
             icon="🔍",
         )
+
+
+def data_sources_line(company) -> None:
+    """Captions: which source filled each group of data, and the status of every layer tried."""
+    groups = {"key_stats": "Key stats", "company_profile": "Profile", "fundamentals": "Fundamentals",
+              "analyst_views": "Analysts", "fund_stats": "Fund stats", "crypto_stats": "Crypto stats"}
+    parts = [f"{groups[g]}: {src}" for g, src in company.data_sources().items()]
+    if parts:
+        st.caption("**Data sources** · " + " · ".join(parts))
+    tried = [f"{layer['layer']}: {layer['status']}" for layer in company.layers]
+    st.caption("Layers tried, in order · " + " · ".join(tried))

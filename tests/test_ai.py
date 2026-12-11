@@ -5,9 +5,8 @@ import re
 import pytest
 
 import ai
-
-
 import risk
+import summary
 
 
 def _payload(currency="USD"):
@@ -282,14 +281,21 @@ def test_short_description_cuts_at_sentence():
 @pytest.mark.parametrize("level", ai.LEVELS)
 def test_summary_prompt_has_all_sections_in_order(level):
     s = ai.system_prompt(level)
-    positions = [s.index(f"**{name}**") for name in ai.SUMMARY_SECTIONS]
+    positions = [s.index(f'"{key}" (**{name}**)') for key in summary.WRITE_ORDER
+                 for name in [summary.HEADINGS[key]]]
     assert positions == sorted(positions)
     assert ai.SUMMARY_SECTIONS == ["What the company does", "Recent performance vs market", "Valuation",
-                                   "Financial health", "What the news says", "Bull points", "Bear points",
+                                   "Financial health", "What the news says", "Strengths", "Risks",
                                    "What to watch next"]
-    assert "exactly 3 bullet points" in s
+    assert "ONE JSON object" in s and "no code fences" in s
+    assert "exactly 3 bullets an optimist" in s and "exactly 3 bullets a skeptic" in s
+    assert "2 to 4 bullets per section" in s and "at most 30 words" in s
+    assert "Don't repeat the same number in several sections" in s
+    assert s.index('"verdict": ONE') < positions[0]
+    assert "key numbers in bold" in s
+    assert "never buy, sell or hold advice" in s                           # the verdict
     assert "Every claim must cite at least one specific number" in s
-    assert "ONLY relative to the" in s and "benchmark_valuation" in s       # valuation only vs data provided
+    assert "ONLY relative to the" in s.replace("\n", " ") and "benchmark_valuation" in s       # valuation only vs data provided
     assert "past valuation multiples are not in the data" in s
     assert "not advice" in s
 
@@ -303,14 +309,14 @@ def test_prompts_have_analyst_rules_and_allowed_benchmarks(prompt):
     assert '"12.3B USD"' in prompt and "(currency not reported)" in prompt     # money strings kept as given
 
 
-def test_summary_uses_bigger_token_budget_than_chat(fake_claude):
-    ai.generate_summary.clear()
+def test_token_budgets(fake_claude):
+    ai._cached_summary.clear()
     ai.generate_summary("sys", "msg", "sk-test-fake")
     ai.chat_reply("Beginner", _payload(), [{"role": "user", "content": "hi"}], "sk-test-fake")
     summary_call, chat_call = fake_claude.calls
     assert summary_call["max_tokens"] == ai.SUMMARY_MAX_TOKENS
     assert chat_call["max_tokens"] == ai.CHAT_MAX_TOKENS
-    assert ai.CHAT_MAX_TOKENS < ai.SUMMARY_MAX_TOKENS <= 8000            # bumped only modestly
+    assert ai.CHAT_MAX_TOKENS == ai.SUMMARY_MAX_TOKENS == 4000
     assert summary_call["model"] == chat_call["model"] == "claude-haiku-5-5"
 
 

@@ -107,8 +107,15 @@ def format_value(value, kind: str, currency: str = "") -> str:
 CURRENCY_NOT_REPORTED = "Currency not reported."
 
 
+LEVERAGE_MEANING = ("Borrowing and lending is a financial company's business, so this ratio doesn't say what it does "
+                    "for other companies.")
+LEVERAGE_NOTE = ("This is a bank, insurer or other financial company: debt_to_equity_ratio and current_ratio are not "
+                 "meaningful for it.")
+
+
 def display_rows(info: dict, currency: str | None = "", company=None) -> dict[str, list[dict]]:
     """{section: [{label, value (formatted), meaning, missing, source, reason}]} for the Fundamentals tab.
+    Rows with "text": True hold words instead of a number ("Not meaningful for banks").
 
     `currency` is the STATEMENT currency (financialCurrency) or empty if unknown: then money cards say the
     currency isn't reported instead of borrowing the quote currency. Money values are shown short ('188M') with
@@ -122,6 +129,12 @@ def display_rows(info: dict, currency: str | None = "", company=None) -> dict[st
         for m in metrics:
             value = values[section][m.key]
             meaning = m.meaning
+            unusable = company.not_meaningful.get(m.info_key) if company is not None and value is None else None
+            if unusable:
+                rows.append({"label": m.label, "value": unusable[0].upper() + unusable[1:],
+                             "meaning": LEVERAGE_MEANING, "missing": False, "source": None, "reason": None,
+                             "text": True})
+                continue
             if m.kind == MONEY and not currency:
                 meaning += " " + CURRENCY_NOT_REPORTED
             rows.append({
@@ -162,6 +175,12 @@ def payload_section(info: dict, company=None) -> dict:
             m.key: money_str(vals[m.key], ccy) if m.kind == MONEY else vals[m.key] for m in metrics
         }
     if company is not None:
+        for section, metrics in SECTIONS.items():
+            for m in metrics:
+                if m.info_key in company.not_meaningful:
+                    out[section.lower().replace(" ", "_")][m.key] = company.not_meaningful[m.info_key]
+        if company.is_financial:
+            out["leverage_note"] = LEVERAGE_NOTE
         out["computed_values"] = {
             m.key: company.source_note(m.info_key).removeprefix("Source: ")
             for metrics in SECTIONS.values() for m in metrics

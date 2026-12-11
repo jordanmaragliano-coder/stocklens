@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import sys
 import types
 from pathlib import Path
@@ -21,6 +22,7 @@ import streamlit as st  # noqa: E402
 import yfinance  # noqa: E402
 
 import ai  # noqa: E402
+import summary  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Fake yfinance
@@ -250,12 +252,23 @@ def fake_yf(monkeypatch):
 # ---------------------------------------------------------------------------
 # Fake Anthropic client
 # ---------------------------------------------------------------------------
+def summary_json(**sections) -> str:
+    """A complete, valid summary reply; keyword args replace sections (or `verdict`)."""
+    verdict = sections.pop("verdict", "Trades at 200.00 USD, ahead of the S&P 500 over the past year.")
+    body = {key: [f"{key} point {i}: **12.3%**" for i in (1, 2, 3)] for key in summary.WRITE_ORDER}
+    return json.dumps({"verdict": verdict, "sections": {**body, **sections}})
+
+
 class FakeClaude:
-    """Records every messages.create call. Set .mode to simulate errors."""
+    """Records every messages.create call. Set .mode to simulate errors.
+
+    Summary requests (data in the user message) get .summary_reply, the chat gets .reply."""
 
     def __init__(self):
         self.calls: list[dict] = []
         self.mode = "ok"
+        self.rejected_params: tuple = ()          # the API answers 400 while the request has one of these
+        self.summary_reply = summary_json(company=["Price is $200 and costs $5.", "Sells **phones**."])
         self.reply = "**Snapshot** Price is $200 and costs $5. P/E: not available in the data."
 
     def create(self, **kwargs):
@@ -272,15 +285,21 @@ class FakeClaude:
         if self.mode == "bad_request":
             raise anthropic.BadRequestError("bad", response=httpx2.Response(400, request=req),
                                             body={"type": "error", "error": {"type": "invalid_request_error", "message": "max_tokens: too large"}})
+        for param in self.rejected_params:
+            if param in kwargs:
+                raise anthropic.BadRequestError("bad", response=httpx2.Response(400, request=req),
+                                                body={"error": {"message": f"{param}: not supported"}})
         if self.mode == "conn":
             raise anthropic.APIConnectionError(request=req)
         if self.mode == "refusal":
             return types.SimpleNamespace(stop_reason="refusal", content=[])
         if self.mode == "max_tokens":
-            return types.SimpleNamespace(stop_reason="max_tokens", content=[types.SimpleNamespace(type="text", text="partial")])
+            text = self.summary_reply if "output_config" in kwargs else "partial"
+            return types.SimpleNamespace(stop_reason="max_tokens", content=[types.SimpleNamespace(type="text", text=text)])
         return types.SimpleNamespace(stop_reason="end_turn", content=[
             types.SimpleNamespace(type="thinking", thinking=""),  # thinking blocks must be skipped
-            types.SimpleNamespace(type="text", text=self.reply),
+            types.SimpleNamespace(type="text", text=self.summary_reply if "<data>" in str(kwargs["messages"])
+                                  else self.reply),
         ])
 
 

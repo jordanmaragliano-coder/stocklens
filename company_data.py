@@ -23,6 +23,7 @@ A failed layer is skipped for FAILURE_COOLDOWN_SECONDS so a blocked source isn't
 from __future__ import annotations
 
 import datetime as dt
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -91,6 +92,25 @@ NEEDED = {
 }
 STATEMENT_FIELDS = set(FUNDAMENTAL_FIELDS) | {"marketCap"}
 
+# Banks, insurers, brokers...: borrowing is their business (deposits, policies), so these ratios say nothing useful.
+# Yahoo's own value is kept if it has one; StockLens never computes one or reports it as missing.
+LEVERAGE_FIELDS = ("debtToEquity", "currentRatio")
+FINANCIAL_SECTORS = {"financial services", "financials", "financial"}
+_BANK_RE = re.compile(r"\bbank(s|ing)?\b|\bsavings institution", re.IGNORECASE)
+_FINANCIAL_RE = re.compile(
+    r"\bbank(s|ing)?\b|\bsavings institution|\binsurance\b|\bcapital markets\b|\basset management\b|"
+    r"\bcredit (services|institutions?)\b|\b(security|commodity) brokers\b|\bfinancial (services|conglomerates?)\b|"
+    r"\bfinance services\b", re.IGNORECASE)
+
+
+def is_financial(sector: str | None, industry: str | None) -> bool:
+    """A bank, insurer, broker or other financial company, by sector or by industry name."""
+    return (sector or "").strip().lower() in FINANCIAL_SECTORS or bool(_FINANCIAL_RE.search(industry or ""))
+
+
+def not_meaningful_text(industry: str | None) -> str:
+    return "not meaningful for " + ("banks" if _BANK_RE.search(industry or "") else "financial companies")
+
 # Currencies quoted in a sub-unit (London pence etc.): (major currency, units per major)
 SUBUNITS = {"GBp": ("GBP", 100), "GBX": ("GBP", 100), "ZAc": ("ZAR", 100), "ILA": ("ILS", 100)}
 
@@ -106,6 +126,7 @@ class CompanyData:
     sources: dict = field(default_factory=dict)             # field -> source label
     details: dict = field(default_factory=dict)             # field -> how it was computed (computed fields only)
     reasons: dict = field(default_factory=dict)             # field -> why it is missing
+    not_meaningful: dict = field(default_factory=dict)      # field -> "not meaningful for banks" (instead of a value)
     layers: list = field(default_factory=list)              # [{"layer", "status", "detail"}]
     rec_counts: dict | None = None                          # analyst rating counts from quoteSummary
     earnings_dates: list = field(default_factory=list)      # from quoteSummary calendarEvents
@@ -117,6 +138,10 @@ class CompanyData:
     @property
     def is_company(self) -> bool:
         return self.quote_type in (EQUITY, "")
+
+    @property
+    def is_financial(self) -> bool:
+        return self.is_company and is_financial(self.info.get("sector"), self.info.get("industry"))
 
     @property
     def financial_currency(self) -> str | None:
@@ -141,11 +166,12 @@ class CompanyData:
         """'yfinance info' or 'computed from Yahoo statements (10), Yahoo quoteSummary (direct) (2), missing (2)'."""
         counts: dict[str, int] = {}
         for key in GROUP_FIELDS[group]:
-            src = MISSING if missing(self.info.get(key)) else self.sources.get(key, MISSING)
+            src = (self.not_meaningful.get(key) or MISSING) if missing(self.info.get(key)) \
+                else self.sources.get(key, MISSING)
             counts[src] = counts.get(src, 0) + 1
         if len(counts) == 1:
             return next(iter(counts))
-        return ", ".join(f"{src} ({n})" for src, n in sorted(counts.items(), key=lambda kv: (kv[0] == MISSING, -kv[1])))
+        return ", ".join(f"{src} ({n})" for src, n in sorted(counts.items(), key=lambda kv: (kv[0] == MISSING, kv[0].startswith("not meaningful"), -kv[1])))
 
     def data_sources(self) -> dict:
         """Per group: where the values came from (for the AI payload and the 'Data sources' line)."""
@@ -947,8 +973,13 @@ def load_company_data(ticker: str, base_info: dict, *, universe_groups: str = ""
     def qt():
         return detect_quote_type(out.info.get("quoteType"), out.info.get("instrumentType"), groups=universe_groups)
 
+    def wanted(fields):
+        """`fields` minus the ratios that mean nothing for this company (so they never trigger more requests)."""
+        financial = is_financial(out.info.get("sector") or universe_sector, out.info.get("industry"))
+        return [k for k in fields if not (financial and k in LEVERAGE_FIELDS)]
+
     # ---- Layer 2: quoteSummary (direct) --------------------------------------
-    if _missing(out.info, _needed(qt())):          # unknown type counts as a stock; indices need nothing
+    if _missing(out.info, wanted(_needed(qt()))):          # unknown type counts as a stock; indices need nothing
         result, status = _run_layer("quoteSummary", ticker, _quote_summary, ticker)
         if result:
             qs_info, counts, dates = result
@@ -982,7 +1013,7 @@ def load_company_data(ticker: str, base_info: dict, *, universe_groups: str = ""
             if missing(out.info.get(k)):
                 out.reasons.setdefault(k, r)
 
-    if is_equity and _missing(out.info, STATEMENT_FIELDS):
+    if is_equity and _missing(out.info, wanted(STATEMENT_FIELDS)):
         result, status = _run_layer("timeseries", ticker, _statements_timeseries, ticker)
         source_status = f"Yahoo timeseries: {status}"
         if not result:
@@ -996,7 +1027,7 @@ def load_company_data(ticker: str, base_info: dict, *, universe_groups: str = ""
 
     # ---- Layer 4: SEC EDGAR ----------------------------------------------------
     sec_sym = sec_symbol(ticker, base_groups) if is_equity else None
-    still = _missing(out.info, STATEMENT_FIELDS - {"forwardPE"}) if is_equity else []
+    still = _missing(out.info, wanted(STATEMENT_FIELDS - {"forwardPE"})) if is_equity else []
     need_profile = is_equity and _missing(out.info, ["industry"])
     if is_equity and (still or need_profile) and sec_sym:
         result, status = _run_layer("sec", sec_sym, _sec_series, sec_sym)
@@ -1046,9 +1077,19 @@ def load_company_data(ticker: str, base_info: dict, *, universe_groups: str = ""
     if is_equity and missing(out.info.get("sector")) and universe_sector:
         fill({"sector": universe_sector}, SRC_UNIVERSE)
 
+    # ---- Ratios that mean nothing for banks & co: keep Yahoo's own, drop computed ones -------
+    if out.is_financial:
+        for k in LEVERAGE_FIELDS:
+            if missing(out.info.get(k)) or out.sources.get(k) in COMPUTED_SOURCES:
+                for d in (out.info, out.sources, out.details, out.reasons):
+                    d.pop(k, None)
+                out.not_meaningful[k] = not_meaningful_text(out.info.get("industry"))
+
     # ---- Reasons for whatever is still missing -------------------------------
     for group in GROUPS_BY_TYPE.get(out.quote_type or EQUITY, []):
         for k in GROUP_FIELDS[group]:
+            if k in out.not_meaningful:
+                continue
             if missing(out.info.get(k)):
                 out.sources[k] = MISSING
                 out.reasons.setdefault(k, NOT_REPORTED)

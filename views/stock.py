@@ -1,4 +1,4 @@
-"""Stock page: header + tabs (Overview, Fundamentals, Performance, News, AI Research, Ask StockLens)."""
+"""Stock page: price header, AI summary + chat (views/ai_panel.py), then tabs with the details."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import company_data
 import fundamentals
 import market
 import risk
+import summary
 import universe
 from data import (
     DataUnavailable,
@@ -20,14 +21,15 @@ from data import (
     load_next_earnings, load_recommendations, select_headlines,
 )
 from formatting import fmt_big, fmt_compact, fmt_num, fmt_pct, fmt_price, fmt_quote_time, md_safe, missing
-from views.common import DISCLAIMER, stock_button
+from views import ai_panel
+from views.common import data_sources_line, stock_button
 
 PERIODS = ["1mo", "3mo", "6mo", "1y", "5y"]
 LINE_COLOR = "#257de0"        # the stock (single-series blue)
 BENCHMARK_COLOR = "#8a94a6"   # the benchmark: neutral gray, so the stock stays the focus
 NON_COMPANY_TYPES = {"ETF": "an ETF", "CRYPTOCURRENCY": "a cryptocurrency", "INDEX": "a market index",
                      "MUTUALFUND": "a mutual fund", "CURRENCY": "a currency", "FUTURE": "a futures contract"}
-TABS = ["Overview", "Fundamentals", "Performance", "News", "AI Research", "Ask StockLens"]
+TABS = ["Overview", "Fundamentals", "Performance", "News"]
 
 
 # ---------------------------------------------------------------------------
@@ -170,23 +172,16 @@ def _overview(ticker, info, currency, volume, next_earnings, metrics, company):
 
 def _card(container, row):
     with container.container(border=True):
-        st.metric(row["label"], row["value"])
+        if row.get("text"):                  # words, not a number: a metric would cut them off
+            st.markdown(f"<small>{row['label']}</small>  \n**{row['value']}**", unsafe_allow_html=True)
+        else:
+            st.metric(row["label"], row["value"])
         extra = ""
         if row["missing"]:
             extra = f" *Not available: {row['reason']}.*" if row.get("reason") else " *Not reported for this symbol.*"
         st.caption(row["meaning"] + extra)
         if row.get("source"):
             st.caption(f"🧮 {row['source']}")
-
-
-def _data_sources_line(company):
-    groups = {"key_stats": "Key stats", "company_profile": "Profile", "fundamentals": "Fundamentals",
-              "analyst_views": "Analysts", "fund_stats": "Fund stats", "crypto_stats": "Crypto stats"}
-    parts = [f"{groups[g]}: {src}" for g, src in company.data_sources().items()]
-    if parts:
-        st.caption("**Data sources** · " + " · ".join(parts))
-    tried = [f"{layer['layer']}: {layer['status']}" for layer in company.layers]
-    st.caption("Layers tried, in order · " + " · ".join(tried))
 
 
 def _fundamentals(info, currency, analyst, company):
@@ -203,7 +198,7 @@ def _fundamentals(info, currency, analyst, company):
             if qt == company_data.ETF:
                 st.caption(f"52-week range: {fmt_price(info.get('fiftyTwoWeekLow'), currency)} – "
                            f"{fmt_price(info.get('fiftyTwoWeekHigh'), currency)}.")
-        _data_sources_line(company)
+        data_sources_line(company)
         return
 
     money_ccy = company.financial_currency            # statement currency; never assume the quote currency
@@ -221,7 +216,7 @@ def _fundamentals(info, currency, analyst, company):
     st.caption("Yahoo's figures are trailing 12 months / most recent quarter and can lag the latest earnings "
                "report. Values marked 🧮 were computed by StockLens from the named source (e.g. last 4 quarters "
                "of statements) and can differ slightly from Yahoo's own numbers.")
-    _data_sources_line(company)
+    data_sources_line(company)
 
     st.markdown("#### What analysts say")
     if not fundamentals.has_analyst_data(analyst):
@@ -336,108 +331,6 @@ def _news(ticker, name, news, headlines, news_is_general):
         st.markdown(f"- {line}" + (f"  \n  <small>{meta}</small>" if meta else ""), unsafe_allow_html=True)
 
 
-STATUS_UI = {
-    risk.WARNING: (st.warning, "⚠️", "WARNING"),
-    risk.OK: (st.success, "✅", "OK"),
-    risk.UNKNOWN: (st.info, "❔", "NO DATA"),
-}
-
-
-def _ai_research(ticker, level, payload, flags, api_key, company):
-    st.info(DISCLAIMER, icon="ℹ️")  # neutral style: yellow is reserved for risk flags
-
-    st.markdown(f"#### AI research summary · {level}")
-    system = ai.system_prompt(level)
-    message = ai.user_message(payload)
-    summary_key = ("summary", ticker, level, hash(system + message))
-    if not api_key:
-        st.info(
-            "🔑 **Add your Anthropic API key to enable AI summaries.** Either set the `ANTHROPIC_API_KEY` "
-            "environment variable before starting the app, or put `ANTHROPIC_API_KEY = \"...\"` in "
-            "`.streamlit/secrets.toml`. The rest of the dashboard works without it."
-        )
-    else:
-        if st.button(f"Generate {level.lower()} summary for {ticker}", type="primary"):
-            with st.spinner(f"Asking {ai.MODEL}..."):
-                try:
-                    st.session_state[summary_key] = ai.generate_summary(system, message, api_key)
-                except ai.SummaryError as e:
-                    st.error(str(e))
-        if summary_key in st.session_state:
-            with st.container(border=True):
-                st.markdown(md_safe(st.session_state[summary_key]))
-            st.caption(f"Generated by {ai.MODEL} using only the data in the panel below. "
-                       "Check it against the numbers on the other tabs.")
-    with st.expander("Data sent to the AI (for fact-checking)"):
-        st.json(payload)
-    _data_sources_line(company)
-
-    st.markdown("#### Risk flags")
-    st.caption(
-        f"Rule-based checks. Thresholds: earnings within {risk.EARNINGS_WARN_DAYS} days · "
-        f"volatility > {risk.HIGH_VOLATILITY_PCT:.0f}% · beta > {risk.HIGH_BETA} · "
-        f"≥ {risk.DRAWDOWN_WARN_PCT:.0f}% below 52-week high."
-    )
-    for flag in flags:
-        box, icon, label = STATUS_UI[flag.status]
-        box(f"**{label}: {flag.name}.** {flag.reason}", icon=icon)
-
-
-def _chat(ticker, level, payload, api_key):
-    # History lives in session_state and is reset whenever the ticker changes.
-    if st.session_state.get("chat_ticker") != ticker:
-        st.session_state["chat_ticker"] = ticker
-        st.session_state["chat_messages"] = []
-    chat = st.session_state["chat_messages"]
-
-    left, right = st.columns([4, 1])
-    left.caption(
-        f"Answers use only the data StockLens loaded for {ticker} (see the AI Research tab), written for a "
-        f"{level.lower()} reader. No buy/sell/hold advice or price predictions. "
-        f"Only the last {ai.CHAT_HISTORY_LIMIT} messages are sent to the AI."
-    )
-    if right.button("Clear chat"):
-        chat.clear()
-        st.rerun()
-
-    messages = st.container()
-    with messages:
-        for m in chat:
-            with st.chat_message(m["role"]):
-                st.markdown(md_safe(m["content"]))
-
-    if not api_key:
-        st.info(
-            "🔑 **Add your Anthropic API key to use the chat assistant.** Set `ANTHROPIC_API_KEY` as an environment "
-            "variable or in `.streamlit/secrets.toml` (see the README)."
-        )
-
-    question = st.chat_input(
-        f"Ask about {ticker}, e.g. 'How does it compare to the index?' or 'What does P/E mean?'",
-        disabled=not api_key,
-    )
-    if question and api_key:
-        chat.append({"role": "user", "content": question})
-        with messages:
-            with st.chat_message("user"):
-                st.markdown(md_safe(question))
-            with st.chat_message("assistant"):
-                if ai.is_advice_request(question):
-                    # Safety net: obvious advice/prediction questions never reach the API.
-                    reply = ai.advice_refusal(ticker)
-                else:
-                    with st.spinner("Thinking..."):
-                        try:
-                            reply = ai.chat_reply(level, payload, chat, api_key)
-                        except ai.SummaryError as e:
-                            reply = None
-                            chat.pop()  # drop the unanswered question so history stays user/assistant pairs
-                            st.error(str(e))
-                if reply:
-                    st.markdown(md_safe(reply))
-                    chat.append({"role": "assistant", "content": reply})
-
-
 # ---------------------------------------------------------------------------
 # Page
 # ---------------------------------------------------------------------------
@@ -519,6 +412,15 @@ def render(ticker: str, level: str, df: pd.DataFrame) -> None:
     st.metric("Latest price", fmt_price(price, currency), delta=delta)
     st.caption(f"🕒 Data as of {quote_time} (Yahoo Finance). Quotes may be delayed ~{delay_min} min.")
 
+    # --- AI first: summary, then chat -------------------------------------------
+    ai_panel.render_summary(
+        ticker=ticker, level=level, payload=payload, flags=flags, api_key=api_key, company=company,
+        quote_time=quote_time,
+        tiles=summary.tiles(company=company, info=info, currency=currency, price=price, metrics=metrics,
+                            analyst=analyst))
+    ai_panel.render_chat(ticker=ticker, level=level, payload=payload, api_key=api_key,
+                         starters=summary.starter_questions(company, bench_name))
+
     tabs = st.tabs(TABS)
     with tabs[0]:
         _overview(ticker, info, currency, volume, next_earnings, metrics, company)
@@ -528,7 +430,3 @@ def render(ticker: str, level: str, df: pd.DataFrame) -> None:
         _performance(ticker, bench_symbol, bench_name, perf_rows, metrics)
     with tabs[3]:
         _news(ticker, name, news, headlines, news_is_general)
-    with tabs[4]:
-        _ai_research(ticker, level, payload, flags, api_key, company)
-    with tabs[5]:
-        _chat(ticker, level, payload, api_key)
